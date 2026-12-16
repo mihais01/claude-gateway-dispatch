@@ -21,23 +21,22 @@ Verification:
 
 Intentionally deferred: persistence, authentication, blocking interactions, prompt injection, Desktop UI automation, Android app, notifications, installer.
 
-## Step 2 — Feasibility gates and public repository foundation
+## Step 2 — Feasibility gates and public repository foundation (done)
 
-- Complete Phase 0: secret scanning (Gitleaks config + local git hooks installer), AGENTS.md, contributing/security docs, repo privacy checks, CI skeleton.
-- Probe the critical unknowns listed in `docs/FEASIBILITY.md`:
-  - real Claude Desktop session hook coverage (including interactive events);
-  - `PermissionRequest` blocking response protocol;
-  - question / plan-approval hook support;
-  - transcript format and incremental reading;
-  - Windows UI Automation tree for Claude Desktop session selection and prompt submission;
-  - locked-screen and minimized-window behavior.
-- Update `docs/FEASIBILITY.md` with evidence and record architectural decisions.
+- Phase 0 foundation: Gitleaks config + pinned checksum-verified installer, local-environment privacy scan, Conventional Commit validator, repository-owned Git hooks, tooling self-tests, community docs, threat model, ADRs, GitHub templates/Dependabot/CI/security workflows.
+- Feasibility probes:
+  - `PermissionRequest` allow/deny protocol and payload schema verified empirically (CLI 2.1.332).
+  - Official hooks reference reviewed; Desktop runtime 2.1.347 protocol strings confirmed.
+  - Synthetic transcript JSONL schema characterized.
+  - Claude Desktop UI Automation RawView exposes Chromium accessibility tree; ControlView too shallow. Session list/composer selector mapping still pending.
+- Updated `docs/FEASIBILITY.md`, ADR 0001, ADR 0002, initial `docs/THREAT_MODEL.md`.
 
-Demo/check: live events from an independent real Claude Desktop session appear on the dashboard; feasibility matrix updated with VERIFIED / UNSUPPORTED / REQUIRES_ALTERNATIVE statuses.
+Still open feasibility gates (tracked in Step 3): interactive Desktop hook round trips (`PermissionRequest`, `AskUserQuestion`, `ExitPlanMode`), Desktop session ↔ hook `session_id` correlation, composer/session-list UIA selectors, minimized/locked-screen behavior.
 
 ## Step 3 — Minimal end-to-end remote interaction slice
 
-- Blocking permission hook with pending interaction stored in backend and resolved from the dashboard (approve/reject), validated against session + interaction ID + expiration.
+- Verify interactive Claude Desktop hook round trips and map session list + composer via UIA RawView.
+- Blocking permission hook with pending interaction stored in backend and resolved from the dashboard (approve/reject), validated against session + interaction ID + expiration, with no-auto-approve fallback.
 - Remote prompt submission into a verified existing session with delivery state tracking.
 - Minimal device pairing/authentication for the remote listener.
 

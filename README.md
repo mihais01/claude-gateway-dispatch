@@ -2,7 +2,7 @@
 
 Monitor and control Claude Code sessions running in the official Claude Desktop app on Windows from an Android phone, over a private network.
 
-> **Status: Step 1 demo.** The repository currently contains a working read-only event pipeline (Claude Code hooks → Rust backend → live web dashboard). Remote prompt submission, remote permission/question resolution, persistence, authentication, the Android app, installer, and notifications are planned in later steps. See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
+> **Status: Step 2 complete (feasibility gates + repository security foundation).** The repository currently contains the Step 1 read-only event pipeline demo (Claude Code hooks → Rust backend → live web dashboard) plus verified protocol findings, secret/privacy scanning, Git hooks, and CI workflows. Remote prompt submission, remote permission/question resolution, persistence, authentication, the Android app, installer, and notifications are planned in later steps. See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) and [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
 
 This is an independent open-source project. It is not affiliated with, endorsed by, or supported by Anthropic.
 
@@ -44,25 +44,40 @@ Use `-LoopbackOnly` to skip binding the Tailscale interface, or `-SkipClaude` to
 
 - Hook ingestion (`POST /api/v1/hooks/ingest`) exists only on the loopback listener and is also checked for a loopback peer address.
 - The Tailscale-facing listener exposes read-only endpoints only (dashboard, health, sessions, SSE events).
-- There is **no authentication yet**; do not port-forward or expose the port beyond loopback/Tailscale. Authentication and device pairing arrive in a later step.
+- There is **no authentication yet**; do not port-forward or expose the port beyond loopback/Tailscale. Authentication and device pairing arrive in a later step. See [SECURITY.md](SECURITY.md).
+
+## Verified protocol findings
+
+- Claude Code hooks (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`, `SessionEnd`, and more) work in a synthetic project with no global Claude configuration changes.
+- `PermissionRequest` allow and deny responses were verified against Claude Code 2.1.332: allow runs the tool; deny with a message blocks it and informs the model.
+- Question answering (`AskUserQuestion` via `PreToolUse` `updatedInput.answers`) and plan approval (`ExitPlanMode`) are documented in the official hooks reference and supported by protocol strings in the bundled Desktop runtime; interactive Desktop validation is pending.
+- Claude Desktop exposes a Chromium accessibility tree through UI Automation `RawView` (semantic names/roles), while `ControlView` is too shallow.
+- Details, versions, and unknowns: [docs/FEASIBILITY.md](docs/FEASIBILITY.md) and [docs/decisions/](docs/decisions/).
 
 ## Repository layout
 
 ```text
 crates/backend/         Rust backend (demo: in-memory state + SSE dashboard)
 crates/claude-hooks/    crc-hook: fast hook payload relay
-scripts/demo.ps1        One-command Step 1 demo
-docs/                   Feasibility notes, implementation plan, status
+scripts/                Demo, security/privacy checks, hooks installer, Gitleaks installer
+.githooks/              Repository-owned pre-commit, commit-msg, pre-push hooks
+docs/                   Feasibility, plan, status, threat model, decisions
+.github/                CI/security workflows, issue and PR templates, Dependabot
 ```
 
 ## Development
 
 ```powershell
+pwsh -File scripts/install-git-hooks.ps1
 cargo build --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+pwsh -File scripts/test-tooling.ps1
+pwsh -File scripts/security-check.ps1 -All -History
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines, hooks behavior, and synthetic fixture rules.
 
 ## Roadmap
 

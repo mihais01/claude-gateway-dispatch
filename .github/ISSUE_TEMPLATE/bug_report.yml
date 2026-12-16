@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a reproducible problem with Claude Remote Control.
+title: "bug: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include secrets, tokens, personal email addresses, private IP addresses,
+        real Claude transcripts, private project names, or unredacted logs.
+        Security vulnerabilities must be reported privately (see SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Project version or commit
+      description: Release tag or commit SHA you are running.
+      placeholder: v0.0.1 or commit hash
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Windows version, Claude Desktop version, network setup (no private addresses).
+      placeholder: Windows 11, Claude Desktop 19.x, Tailscale
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal synthetic steps. Do not paste private conversation content.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include sanitized errors or a sanitized diagnostic export when available.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Privacy checklist
+      options:
+        - label: I removed secrets, personal data, private IPs, and real conversation content from this report.
+          required: true
+        - label: This is not a security vulnerability (security reports go through SECURITY.md).
+          required: true

@@ -10,17 +10,21 @@ Independent open-source remote control for Claude Code sessions in Claude Deskto
 
 - `crates/backend/` — Rust backend (Axum, Tokio; SQLite/SQLx in later steps). Library in `src/lib.rs`, binary in `src/main.rs`, dashboard asset in `src/dashboard.html`.
 - `crates/claude-hooks/` — `crc-hook` binary: reads Claude Code hook JSON from stdin and forwards it to the local backend.
-- `scripts/` — PowerShell 7 development/demo/maintenance scripts.
-- `docs/` — feasibility, plan, status, decisions. Keep them synchronized with implementation.
+- `scripts/` — PowerShell 7 development/demo/security scripts.
+- `.githooks/` — repository-owned hooks enabled by `scripts/install-git-hooks.ps1` (`core.hooksPath`).
+- `docs/` — feasibility, plan, status, threat model, decisions. Keep synchronized with implementation.
 - `tests/fixtures/`, `tests/integration/`, `tests/e2e/` — synthetic fixtures and tests (added in later steps).
 
 ## Commands
 
 ```powershell
+pwsh -File scripts/install-git-hooks.ps1   # one-time: hooks + pinned gitleaks
 cargo build --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+pwsh -File scripts/test-tooling.ps1
+pwsh -File scripts/security-check.ps1 -All -History
 pwsh -File scripts/demo.ps1
 ```
 

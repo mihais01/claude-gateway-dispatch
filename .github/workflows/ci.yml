@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust format, lint, and tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Ensure Rust components
+        shell: pwsh
+        run: |
+          rustup component add rustfmt clippy
+          rustc --version
+          cargo --version
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace
+
+  commits:
+    name: Conventional Commit validation
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Validate commit messages
+        shell: pwsh
+        run: |
+          $before = '${{ github.event.before }}'
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $base = '${{ github.event.pull_request.base.sha }}'
+            $commits = @(& git rev-list "$base..HEAD")
+          } elseif ($env:GITHUB_EVENT_NAME -eq 'push' -and $before -match '^[0-9a-f]{40}$' -and $before -notmatch '^0+$') {
+            $commits = @(& git rev-list "$before..HEAD")
+          } else {
+            $commits = @(& git rev-list --max-count=1 HEAD)
+          }
+          if (-not $commits -or $commits.Count -eq 0) {
+            Write-Host 'No commits to validate.'
+            exit 0
+          }
+          $failed = $false
+          foreach ($commit in $commits) {
+            $tmp = New-TemporaryFile
+            & git log -1 --format=%B $commit | Set-Content -Path $tmp -Encoding utf8
+            Write-Host "Checking $commit"
+            & pwsh -NoProfile -File scripts/check-commit-msg.ps1 $tmp
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+          }
+          if ($failed) { exit 1 }
+
+  tooling:
+    name: Secret, privacy, and tooling checks
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install Gitleaks (pinned, checksum-verified)
+        shell: pwsh
+        run: ./scripts/install-gitleaks.ps1
+
+      - name: Tooling self-tests
+        shell: pwsh
+        run: ./scripts/test-tooling.ps1
+
+      - name: Security and privacy checks
+        shell: pwsh
+        run: ./scripts/security-check.ps1 -All -History

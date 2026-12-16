@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/mihais01/claude-remote-control/security/advisories/new
+    about: Report vulnerabilities privately. Do not open a public issue with security details.
+  - name: Development status and troubleshooting
+    url: https://github.com/mihais01/claude-remote-control/blob/main/README.md
+    about: Check current status, known limitations, and demo setup before opening an issue.
