@@ -2,11 +2,11 @@
 
 Monitor and control Claude Code sessions running in the official Claude Desktop app on Windows from an Android phone, over a private network.
 
-> **Status: Step 3 complete (minimal end-to-end remote interaction slice).** The repository contains a working backend with in-memory state, hook relay, device pairing/authentication, remote permission approval from the web dashboard, and remote prompt submission through a Windows UI Automation helper (`crc-uia`). Persistence, the Flutter Android app, notifications, installer, and production hardening are planned in later steps. See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) and [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
+> **Status: Step 4 complete (production backend foundations).** The repository contains a SQLite-persisted Rust backend with configuration files/OS directories, device pairing and authentication, remote permission approval, remote prompt submission through a Windows UI Automation helper (`crc-uia`), audit logging, pairing rate limiting, OpenAPI specification, and resumable SSE/WebSocket event streams. The Flutter Android app, notifications, installer, and further hardening are planned in later steps. See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) and [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
 
 This is an independent open-source project. It is not affiliated with, endorsed by, or supported by Anthropic.
 
-## What works now (Step 3 slice)
+## What works now (Step 4)
 
 ```text
 Claude Code hooks ──► crc-hook ──► local-only ingest ──► crc-backend ──► SSE / REST
@@ -20,6 +20,10 @@ Claude Code hooks ──► crc-hook ──► local-only ingest ──► crc-b
 - **Remote permission approval:** `PermissionRequest` hooks block on the backend while a pending interaction waits. The dashboard shows tool name, command/input, permission suggestions, session, interaction ID, and expiry. Approve once returns the exact `decision.behavior: "allow"` hook JSON; reject returns `deny` with an optional explanation. Duplicate, expired, and cross-session responses are rejected. Backend loss, timeout, expiry, or unexpected responses make `crc-hook` exit silently so Claude Code falls back to its normal local prompt — it never auto-approves. Persistent permission changes are not offered.
 - **Remote prompt submission:** paired devices can submit prompts to a tracked session with delivery states (`QUEUED`, `SENDING`, `SUBMITTED`, `CONFIRMED`, `FAILED`, `DELIVERY_UNCERTAIN`), `client_request_id` idempotency, and no automatic resend on uncertain delivery. `crc-uia` verifies the active Claude Desktop session's title and project against the target, refuses to overwrite a non-empty local draft, sets the composer through UI Automation `ValuePattern`, invokes the Send button, and verifies the composer cleared. Confirmation arrives through the `UserPromptSubmit` hook; missing confirmation becomes `DELIVERY_UNCERTAIN`.
 - **Live dashboard:** responsive dark/light web UI used by both the local workstation and paired remote devices (pairing screen, pending permission cards, session cards with prompt composer/drafts, prompt states, pairing-code panel with device revocation, live event feed).
+- **Persistence and recovery:** SQLite via SQLx with embedded migrations. Devices, pairing challenges, sessions, events, interactions, prompts, audit entries, and hook dedupe keys survive restart. On startup: pending interactions become `EXPIRED`, unsettled prompts become `DELIVERY_UNCERTAIN` (never auto-resent), and active sessions become `DISCONNECTED` until new hook activity; recovery events and audit entries are written.
+- **Configuration and operations:** defaults < TOML config file (`--config` / `CRC_CONFIG_PATH` / OS config dir) < environment overrides; OS-convention data/log directories (`%LOCALAPPDATA%\claude-remote-control\{data,logs}` on Windows); daily rolling tracing logs; graceful shutdown; configurable event retention pruning; `/api/v1/health` reports database status and uptime.
+- **Event cursors:** SSE (`/api/v1/events`) and WebSocket (`/api/v1/ws`) resume with `?since=<seq>` / `Last-Event-ID` from durable SQLite history beyond the in-memory ring; WebSocket supports ping/pong and closes on device revocation.
+- **Security/ops controls:** pairing attempts are rate limited per IP and globally (429 + `Retry-After`); audit log records pairing, device, interaction, and prompt actions (`GET /api/v1/audit`); hook payload dedupe using strong identifiers (`prompt_id`/`tool_use_id`) is persisted; session state transitions are checked against an explicit graph.
 
 ## Demo (Windows, PowerShell 7)
 
@@ -49,11 +53,13 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8787/api/v1/sessions/<sess
 
 `crc-uia inspect` prints the active Claude Desktop session title, project folder, and composer state for diagnostics.
 
+See [docs/API.md](docs/API.md) and [docs/openapi.yaml](docs/openapi.yaml) for the REST/SSE/WebSocket contract, and [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for config keys, environment variables, and OS directory layout. Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ## Security boundary
 
 - **Local listener** (`127.0.0.1`): hook ingestion (loopback peer checked), local dashboard/API, pairing challenge creation, device administration. No remote network exposure.
 - **Remote listener** (Tailscale address, authenticated): public dashboard shell, `/api/v1/health`, `/api/v1/pair/complete`; every session, interaction, prompt, device, and SSE endpoint requires a valid device bearer token or cookie. Hook ingestion is not exposed.
-- State (sessions, devices, interactions, prompts) is in memory for Step 3; restarting clears it. Do not port-forward or expose the remote listener beyond loopback/Tailscale. See [SECURITY.md](SECURITY.md) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+- State is persisted in a local SQLite database under the OS data directory (unencrypted at rest; protect via OS account/permissions) and logs under the OS log directory. Do not port-forward or expose the remote listener beyond loopback/Tailscale. See [SECURITY.md](SECURITY.md) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 
 ## Verified protocol findings
 
@@ -65,12 +71,13 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8787/api/v1/sessions/<sess
 ## Repository layout
 
 ```text
-crates/backend/             Rust backend: hooks, interactions, auth/pairing, prompts, SSE, dashboard
+crates/backend/             Rust backend: hooks, interactions, auth/pairing, prompts, SQLite store, config, SSE/WS, dashboard
 crates/claude-hooks/        crc-hook: fast hook relay + blocking PermissionRequest decision relay
 crates/windows-automation/  crc-uia: Windows UI Automation submit/inspect helper
 scripts/                    Demo, security/privacy checks, hooks installer, Gitleaks installer, tooling tests
 .githooks/                  Repository-owned pre-commit, commit-msg, pre-push hooks
-docs/                       Feasibility, plan, status, threat model, decisions
+config/                     Default and example TOML configuration templates
+docs/                       Feasibility, plan, status, threat model, decisions, API, architecture, config
 .github/                    CI/security workflows, issue and PR templates, Dependabot
 ```
 

@@ -8,12 +8,13 @@ Independent open-source remote control for Claude Code sessions in Claude Deskto
 
 ## Structure
 
-- `crates/backend/` — Rust backend (Axum, Tokio; SQLite/SQLx in later steps). Modules: `model`, `state`, `hooks`, `interactions`, `auth`, `prompts`, `automation`, `api`; dashboard asset in `src/dashboard.html`. Local router has hook ingest/pairing/device admin; remote router requires device auth.
+- `crates/backend/` — Rust backend (Axum, Tokio, SQLx SQLite). Modules: `model`, `state`, `store`, `config`, `hooks`, `interactions`, `auth`, `prompts`, `automation`, `api`; migrations in `migrations/`, dashboard asset in `src/dashboard.html`. Local router has hook ingest/pairing/device admin; remote router requires device auth. OpenAPI contract in `docs/openapi.yaml` is enforced by `tests/openapi_contract.rs`.
 - `crates/claude-hooks/` — `crc-hook` binary: forwards hook JSON to local backend; blocks on `PermissionRequest` wait and prints exact allow/deny JSON, otherwise exits silently for local fallback.
 - `crates/windows-automation/` — `crc-uia` binary: UI Automation `submit-prompt` (active-session verification, draft protection, Send invocation) and `inspect`.
 - `scripts/` — PowerShell 7 development/demo/security scripts.
 - `.githooks/` — repository-owned hooks enabled by `scripts/install-git-hooks.ps1` (`core.hooksPath`).
-- `docs/` — feasibility, plan, status, threat model, decisions. Keep synchronized with implementation.
+- `config/` — default and example TOML templates (never real secrets/addresses).
+- `docs/` — feasibility, plan, status, threat model, decisions, API/OpenAPI, architecture, configuration. Keep synchronized with implementation.
 - `tests/fixtures/`, `tests/integration/`, `tests/e2e/` — synthetic fixtures and tests (added in later steps).
 
 ## Commands
@@ -26,8 +27,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 pwsh -File scripts/test-tooling.ps1
 pwsh -File scripts/security-check.ps1 -All -History
-pwsh -File scripts/demo.ps1                # Step 3 demo; -AutoDecision approve|reject for smoke
+pwsh -File scripts/demo.ps1                # permission demo; -AutoDecision approve|reject for smoke
 ```
+
+Configuration precedence: defaults < TOML file (`--config`, `CRC_CONFIG_PATH`, OS config dir) < env overrides. See `docs/CONFIGURATION.md`. Tests use in-memory `new_state*` helpers; persistent behavior uses `open_persistent_state` with a temp SQLite file (see `tests/step4.rs`).
 
 ## Rules
 

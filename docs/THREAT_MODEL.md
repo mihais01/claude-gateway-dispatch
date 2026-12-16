@@ -1,6 +1,6 @@
 # Threat Model
 
-- **Status:** Updated after Step 3 (initial model from Step 2; expanded during Phase 7 security hardening).
+- **Status:** Updated after Step 4 (persistence, audit, rate limiting, WS); expanded during Phase 7 security hardening.
 - **Scope:** Windows backend, Claude Code hook relay, Claude Desktop integration (`crc-uia`), mobile app, notifications, private networking, installer/updater.
 
 Claude Remote Control is a privileged remote-control system that can indirectly cause code execution on a workstation through existing Claude Code sessions. It must mirror Claude Code's permissions rather than bypass them.
@@ -30,11 +30,11 @@ Claude Remote Control is a privileged remote-control system that can indirectly 
 
 | Threat | Impact | Controls now (Step 3) | Planned controls |
 |---|---|---|---|
-| Unauthorized remote dashboard/API access | Session data disclosure; command execution via approvals/prompts | Remote session/interaction/prompt/device/SSE APIs require paired device token (Bearer or HttpOnly cookie); unauthenticated = 401; hook ingest absent from remote listener; pairing challenge loopback-only, single-use, expiring | Persist devices securely; add pairing attempt rate limiting; TLS guidance/options; authentication tests in Android app |
+| Unauthorized remote dashboard/API access | Session data disclosure; command execution via approvals/prompts | Remote session/interaction/prompt/device/audit/SSE/WS APIs require paired device token (Bearer or HttpOnly cookie); unauthenticated = 401; hook ingest absent from remote listener; pairing challenge loopback-only, single-use, expiring; devices/pairing persisted in SQLite (token hashes only) | TLS guidance/options; authentication tests in Android app; encrypted storage option |
 | Stolen/leaked device token | Impersonation | 256-bit-class random token; only SHA-256 hash stored; HttpOnly SameSite=Strict cookie; device revocation invalidates token and terminates active SSE; cross-device revocation forbidden | OS-backed credential storage (Android), key rotation, audit log, optional short-lived tokens |
-| Pairing code guessing or replay | Device registration | 40-bit code, single-use removal under lock, short TTL, max active challenges, loopback-only creation, challenge removed on expiry | Rate limiting / lockout on pair completion; longer codes/QR for production |
+| Pairing code guessing or replay | Device registration | 40-bit code, single-use removal under lock, short TTL, max active challenges, loopback-only creation, challenge removed on expiry; failed pairing attempts rate limited per IP and globally (429 + Retry-After, audit); challenges persisted | Persist rate-limit counters across restart; longer codes/QR for production |
 | Forged or replayed hook events | Spoofed state/permissions | Loopback-only ingest listener + loopback peer check; remote listener has no ingest route; interaction IDs generated server-side | Authenticated local IPC; per-session binding; replay protection for interaction responses |
-| Cross-session prompt/approval | Wrong session executes action | Interaction respond requires matching `session_id` (403) and exact interaction ID; prompts are addressed by session ID; `crc-uia` refuses unless active Desktop title AND project match target and fails closed | Reliable session-ID ↔ Desktop session mapping; non-active session selection with revalidation |
+| Cross-session prompt/approval | Wrong session executes action | Interaction respond requires matching `session_id` (403) and exact interaction ID; prompts are addressed by session ID; `crc-uia` refuses unless active Desktop title AND project match target and fails closed; prompt idempotency unique index `(session_id, client_request_id)` | Reliable session-ID ↔ Desktop session mapping; non-active session selection with revalidation |
 | Duplicate or stale permission approval | Unintended execution or confusion | Interactions pending-only, single-use resolution under lock, duplicate → 409, expired → 410, expiry clears pending; UI disables in-flight buttons | Persisted state machine across restarts, audit trail |
 | Automatic approval fallback | Security bypass | `crc-hook` prints a decision only for valid HTTP 200 allow/deny JSON; timeout/204/backend loss/invalid response exits 0 without stdout (local prompt); backend expiry returns 204; approve never adds updatedPermissions | Tests expanded for Desktop interactive fallback; monitoring/metrics |
 | Permission rule bypass | Elevated execution | Approval returns only `decision.behavior: "allow"`; no updatedInput/updatedPermissions; Claude Code deny rules remain authoritative | Review response builders; security tests for persistent permissions option if ever added |
@@ -42,12 +42,14 @@ Claude Remote Control is a privileged remote-control system that can indirectly 
 | Local draft overwrite / UI interference | Data loss | `crc-uia` refuses if composer has any non-whitespace draft; verifies readback; verifies exactly one enabled visible Send button; restores empty composer on pre-send failure; refuses offscreen window | Serialized UI lock across operations, foreground/minimized/locked tests, optional injection only if semantic UIA insufficient |
 | Prompt delivery duplication or loss | Duplicate execution/confusion | `client_request_id` idempotency; explicit states incl. FAILED and DELIVERY_UNCERTAIN; uncertain/confirmed prompts never auto-resent; confirmation via UserPromptSubmit hook; timeout marks uncertain | Persistence of prompts/idempotency keys; transcript fallback; Android UI states |
 | Windows lock-screen / protected desktop misuse | Security boundary violation | `crc-uia` refuses offscreen composer; documented NOT_TESTED | Probe locked/minimized behavior; never bypass Windows security boundaries |
-| Backend crash or hook delay affects Claude Desktop | Deniability/usability | Non-blocking hooks 400 ms; interactive hooks bounded timeout + expiry fallback; backend timeout ticker | Persistence/recovery, stress tests, process isolation tests |
+| Backend crash or hook delay affects Claude Desktop | Deniability/usability | Non-blocking hooks 400 ms; interactive hooks bounded timeout + expiry fallback; backend timeout ticker; startup recovery expires pending interactions, marks in-flight prompts `DELIVERY_UNCERTAIN` (no auto-resend), reconnects sessions as `DISCONNECTED`; WAL persistence; audit of recovery actions | Stress tests, process isolation tests, authenticated local IPC |
 | Secrets/machine-specific data in repository | Credential exposure, privacy loss | `.gitignore`, `.gitleaks.toml` default + custom rules, local-environment privacy scan, hooks, CI, pinned tools, identity policy | Pre-release history scan, release artifact inspection, dependency/license checks, SBOM |
 | Malicious/compromised dependency or tool | Supply-chain compromise | Minimal dependencies, lockfile committed, pinned GitHub Actions, checksum-verified Gitleaks install, `cargo audit` in CI | `cargo deny` license/advisory policy, Dependabot, release provenance/SBOM |
 | Notification content leakage or spoofed action | Privacy/authorization | Not implemented yet | Provider abstraction, privacy-safe default content, no authority in URLs/actions, authenticated ntfy topics/credentials |
 | Malicious/updated Claude Desktop version breaking selectors | Wrong control action | `crc-uia` fails closed when expected title/folder/composer/Send controls missing or ambiguous | Version-aware self-check, disable affected controls, diagnostics |
-| DoS via large transcripts/payloads/logs | Resource exhaustion | Bounded events ring, bounded interactions (1000), bounded devices (50), bounded challenges (20), prompt length limit 100k, bounded HTTP response in hook | Bounded queues, pagination, retention, body size limits, backpressure |
+| DoS via large transcripts/payloads/logs | Resource exhaustion | Bounded events ring, bounded interactions (1000), bounded devices (50), bounded challenges (20), prompt length limit 100k, bounded HTTP response in hook, configurable event retention pruning, hook dedupe cache cap, rate-limited pairing, bounded resume backlog | Request body size limits, backpressure, log rotation size caps |
+| Audit evasion / missing history | Harder incident response | Persisted `audit_log` for pairing/device/interaction/prompt/recovery actions exposed via authenticated `/api/v1/audit`; no secrets or prompt text in audit details | Tamper-evident logging, log backup/retention policy, audit review tests |
+| Local database/log disclosure | Private session data exposure | Data/logs stored under per-user OS directories; token hashes only; config rejects unknown keys; public repo templates contain placeholders only | Encryption at rest, ACL verification, diagnostic export redaction |
 
 ## Assumptions
 
@@ -60,7 +62,7 @@ Claude Remote Control is a privileged remote-control system that can indirectly 
 ## Open items
 
 - Replace loopback HTTP ingest with authenticated local IPC (restricted named pipe).
-- Move devices, pairing challenges, interactions, and prompts into persistent storage with audit logging and rate limiting.
+- Encrypt or ACL-verify the local SQLite database and logs; add size-based log rotation caps.
+- Persist pairing rate-limit counters across restart; add request body size limits.
 - Complete interactive Desktop validation of permission/question/plan hooks and UI Automation lifecycle states.
-- Add security tests for replay across restarts, pairing rate limiting, and Android credential storage.
-- Conduct dependency audit/license review and adversarial review before release.
+- Add Android secure credential storage tests; conduct dependency audit/license policy (`cargo deny`) and adversarial review before release.

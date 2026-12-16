@@ -1,0 +1,104 @@
+# API Guide (v1)
+
+The machine-readable contract is [docs/openapi.yaml](openapi.yaml), enforced by `crates/backend/tests/openapi_contract.rs`.
+
+## Listeners and authentication
+
+- **Local listener** (default `127.0.0.1:8787`): local dashboard, local admin APIs, pairing challenge creation (`POST /api/v1/pairing/challenges`), and hook ingestion (`POST /api/v1/hooks/ingest`). Hook ingest also requires a loopback peer address. Local calls do not need device credentials.
+- **Remote listener** (private interface, e.g. Tailscale address): public `GET /`, `GET /api/v1/health`, `POST /api/v1/pair/complete`. Every other `/api/v1/*` endpoint requires a paired device credential:
+  - `Authorization: Bearer <token>` (token returned once by pairing), or
+  - `crc_device_token=<token>` HttpOnly `SameSite=Strict` cookie (set by pairing; used by the web dashboard, EventSource, and browser WebSocket).
+- Unauthenticated remote API calls return `401 {"error":"unauthorized"}`.
+- Hook ingestion and pairing challenge creation are not routed on the remote listener.
+
+## Pairing flow
+
+1. Locally create a challenge: `POST /api/v1/pairing/challenges` -> `{ "code": "ABCD-EFGH", "expires_at": ..., "ttl_ms": 300000 }`. Codes are single-use, 8 characters from a 32-symbol alphabet, loopback-only creation.
+2. On the remote listener: `POST /api/v1/pair/complete` with `{ "code", "device_name" }`.
+3. Success returns `{ "device_id", "device_name", "token_type": "Bearer", "token" }` and sets the cookie. Only the SHA-256 token hash is stored.
+4. Failed attempts are rate limited per IP and globally; excess attempts return `429` with `Retry-After`.
+5. Revoke with `DELETE /api/v1/devices/{id}` (local admin any device; remote device self only). Revocation removes the token, broadcasts a revocation, and terminates that device's active SSE/WebSocket streams.
+
+## Error format
+
+Errors are JSON objects: `{ "error": "machine_code", "message": "human readable" }` with appropriate HTTP status (400, 401, 403, 404, 409, 410, 429, 500, 503).
+
+## Sessions and events
+
+- `GET /api/v1/sessions` -> `{ sessions: [Session], cursor }`.
+- `GET /api/v1/sessions/{id}` -> `{ session }`.
+- `GET /api/v1/interactions?status=all|pending|resolved` -> newest 100 interactions.
+- `GET /api/v1/interactions/{id}`.
+- `GET /api/v1/audit?limit=1..500` -> newest audit entries.
+
+### Event resumability (SSE and WebSocket)
+
+Events have a monotonically increasing `seq` persisted in SQLite. Clients reconnect using `?since=<lastSeq>` or the `Last-Event-ID` header. The server returns backlog events with `seq > since` from durable storage (up to 10,000 per resume), falling back to the in-memory ring when persistence is unavailable. A fresh connection with no `since` receives the last 50 events.
+
+**SSE** `GET /api/v1/events`:
+
+```text
+event: snapshot
+data: {"type":"snapshot","sessions":[...],"events":[...],"interactions":[...],"cursor":42,"auth":{...}}
+
+event: event
+id: 43
+data: {"seq":43,"ts_ms":...,"session_id":"...","kind":"ToolExecutionStarted","summary":"..."}
+```
+
+Lagged subscribers receive `event: resync`; device revocation ends the stream.
+
+**WebSocket** `GET /api/v1/ws`:
+
+```json
+{"type":"snapshot","sessions":[],"events":[],"interactions":[],"cursor":42,"auth":{"device_id":"...","device_name":"Phone","local":false}}
+{"type":"event","event":{"seq":43,"ts_ms":0,"session_id":"...","kind":"...","summary":"..."}}
+{"type":"ping"}
+{"type":"pong"}
+{"type":"revoked"}
+```
+
+The server sends `{"type":"ping"}` every 15 seconds and replies `{"type":"pong"}` to client `{"type":"ping"}`. On revocation it sends `{"type":"revoked"}` and closes.
+
+## Permission interactions
+
+Hook path (local only): `POST /api/v1/hooks/ingest?wait=1` with a Claude Code `PermissionRequest` payload blocks until resolved or expired. If resolved, the response body is the exact hook decision JSON (`allow`, or `deny` with message); if expired, the response is `204` with no body so Claude Code falls back to its local prompt. Duplicate hook payloads carrying `prompt_id`/`tool_use_id` return `{"ok":true,"duplicate":true,"seq":...}` without reapplying state.
+
+Remote decision: `POST /api/v1/interactions/{id}/respond`
+
+```json
+{"action": "approve", "session_id": "<session-id>"}
+{"action": "reject", "session_id": "<session-id>", "message": "Not on this branch"}
+```
+
+- `approve` cannot include `message`; approval returns only `decision.behavior: "allow"` (no `updatedInput`, no `updatedPermissions`).
+- Wrong session -> `403`; non-pending duplicate -> `409`; expired -> `410`.
+- Expiry is enforced by waiter timeout, request checks, list/get, and a background ticker.
+- If the backend restarts, persisted pending interactions become `EXPIRED` with an `interaction.expired_on_recovery` audit entry (the original hook connection is gone).
+
+## Prompts
+
+`POST /api/v1/sessions/{id}/prompts`
+
+```json
+{"prompt": "Run the tests", "client_request_id": "optional-idempotency-key"}
+```
+
+- Validates non-empty prompt <= 100,000 characters and a non-closed tracked session.
+- Same session + `client_request_id` returns the existing record with `200` and `deduplicated: true`; it never resubmits.
+- New submission returns `202`; delivery runs asynchronously and reports states:
+  `QUEUED -> SENDING -> SUBMITTED -> CONFIRMED`, plus `FAILED` and `DELIVERY_UNCERTAIN`.
+- Confirmation comes from a matching `UserPromptSubmit` hook. No confirmation within `prompt_confirm_timeout_ms` (default 15 s) marks the prompt `DELIVERY_UNCERTAIN`; uncertain prompts are never auto-resent.
+- On backend restart, any non-terminal prompt becomes `DELIVERY_UNCERTAIN` with the reason `backend restarted before delivery was confirmed`.
+- `GET /api/v1/sessions/{id}/prompts` and `GET /api/v1/prompts/{id}` return status.
+- Delivery to Claude Desktop uses `crc-uia` (active session title/project verification, draft preservation). See ADR 0003 for constraints.
+
+## Health and persistence
+
+`GET /api/v1/health` returns:
+
+```json
+{"status":"ok","service":"claude-remote-control","version":"0.0.1","api":"v1","database":"ok","uptime_ms":12345}
+```
+
+`database` is `ok`, `disabled` (in-memory tests/library use), or `unavailable` (503 degraded). SQLite runs with WAL, `synchronous=NORMAL`, a 5-second busy timeout, and embedded migration SQL from `crates/backend/migrations/` applied through a `schema_migrations` runner.

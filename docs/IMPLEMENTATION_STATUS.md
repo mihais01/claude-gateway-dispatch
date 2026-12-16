@@ -1,56 +1,60 @@
 # Implementation Status
 
-Current step: **Step 3 — Minimal end-to-end remote interaction slice: complete, awaiting review.**
+Current step: **Step 4 — Production backend foundations: complete, awaiting review.**
 
 ## Completed
 
 ### Step 1 — Live event pipeline demo
 
-- Rust workspace with `crc-backend` (lib + bin) and `crc-hook`; in-memory session registry; loopback-only hook ingestion; read-only REST/SSE dashboard; synthetic demo runner; initial tests.
+- Rust workspace with `crc-backend` and `crc-hook`; in-memory event pipeline, loopback-only hook ingestion, SSE dashboard, synthetic demo runner, initial tests.
 
 ### Step 2 — Feasibility gates and public repository foundation
 
-- Gitleaks config + pinned checksum-verified installer; local-environment privacy scan; Conventional Commits validator; repository-owned Git hooks; tooling self-tests; threat model; ADRs 0001/0002; CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, CHANGELOG; GitHub templates, Dependabot, CI/security workflows.
+- Gitleaks config + pinned checksum-verified installer; local-environment privacy scan; Conventional Commits validator; repository-owned Git hooks; tooling self-tests; threat model; ADRs 0001/0002; community docs; GitHub templates, Dependabot, CI/security workflows.
 - Feasibility probes: `PermissionRequest` allow/deny, transcript schema, UIA RawView accessibility tree, hook protocol research.
 
 ### Step 3 — Minimal end-to-end remote interaction slice
 
-- Backend refactored into modules (`model`, `state`, `hooks`, `interactions`, `auth`, `prompts`, `automation`, `api`).
-- **Pairing/auth:** local-only `POST /api/v1/pairing/challenges` (single-use 8-char code, expiry, caps); remote `POST /api/v1/pair/complete` with device name validation, token (SHA-256 hash stored), HttpOnly SameSite=Strict cookie + bearer token; protected remote routes via auth middleware; device listing/revocation (self or local admin) with SSE stream termination on revocation; auth status endpoint.
-- **Permission interactions:** blocking `PermissionRequest` hook relay with expiry/fallback; backend interaction state with per-interaction wait channels, expiry ticker, lazy expiry, binding to session + interaction ID; approve/reject API and events; exact hook decisions (allow without updatedPermissions; deny with message/default message); dashboard approval cards with countdown, explanation box, in-flight disabling.
-- **Prompt submission:** `POST/GET` prompt APIs with delivery states, validation, `client_request_id` idempotency, asynchronous `CommandPromptSubmitter` invoking `crc-uia`, hook-based confirmation, confirmation timeout -> `DELIVERY_UNCERTAIN`; `crc-uia` Rust Windows UI Automation helper (`submit-prompt`, `inspect`) with active session title/project verification, draft protection, `ValuePattern` set/readback, unambiguous Send `InvokePattern`, composer-clear verification.
-- **Dashboard:** pairing screen for remote devices; local pairing code generation + device revocation; pending permissions panel; session cards with composer, localStorage drafts, prompt status list; events feed; auth-aware SSE reconnect/401 handling.
-- `scripts/demo.ps1` updated to Step 3: starts backend, prints pairing code, creates synthetic project hooks, runs a real Claude permission session; interactive approve/reject from dashboard/phone or `-AutoDecision approve|reject` through authenticated remote API.
-- Tests: existing 3 unit + 6 hook_flow tests; 12 Step 3 backend tests; 1 automation adapter test; 3 hook unit + 7 hook relay integration tests. Total 32 Rust tests.
-- Live verification:
-  - Real Claude Code CLI 2.1.332 session blocked on `PermissionRequest`; paired remote API approved (file created, command ran) and rejected with explanation (file absent, message delivered).
-  - `crc-uia` against live Claude Desktop 19.28495.1.0 (bundled Code 2.1.347): inspect works; prompt submission returned `submitted`, assistant response verified in transcript; wrong title/project refused; non-empty local draft refused and preserved.
-  - Backend prompt API invoked `crc-uia`: status `SENDING -> SUBMITTED`, expected assistant response in Desktop transcript; duplicate `client_request_id` deduplicated.
-- Docs updated: README, FEASIBILITY, THREAT_MODEL, ADR 0003, implementation plan/status, CHANGELOG, SECURITY, .env.example.
+- Pairing/auth (single-use loopback challenges, hashed bearer token + HttpOnly cookie, revocation closing SSE), blocking permission interactions with expiry/session/request binding and no-auto-approve fallback, prompt pipeline with delivery states/idempotency/hook confirmation, `crc-uia` Windows UI Automation helper, dashboard pairing/permission/composer UI, Step 3 demo.
+- Live verified: real Claude CLI permission approve/reject via paired remote API; `crc-uia` prompt submission into live Claude Desktop session with transcript verification and draft/wrong-target refusals.
+
+### Step 4 — Production backend foundations
+
+- **Persistence:** `crates/backend/src/store.rs` SQLite via SQLx 0.9 / libsqlite3-sys 0.39, embedded migration `migrations/0001_initial.sql` (devices, pairing_challenges, sessions, events, interactions, prompts, audit_log, hook_dedupe) with a `schema_migrations` runner, WAL + `synchronous=NORMAL` + busy timeout. Write-through from runtime state; startup rehydration and crash recovery:
+  - pending interactions → `EXPIRED` (+ event/audit);
+  - non-terminal prompts → `DELIVERY_UNCERTAIN` (never auto-resent);
+  - active sessions → `DISCONNECTED` until new hook activity;
+  - sequence continues from `MAX(events.seq)`.
+- **Configuration/ops:** `config.rs` precedence defaults < TOML file (`--config`, `CRC_CONFIG_PATH`, OS config dir) < env overrides with unknown-key rejection; OS-convention config/data/log directories; `config/default.toml` and `config/example.toml`; tracing stdout + daily rolling log file; graceful shutdown with pool close; 2 s interaction expiry ticker; 6 h retention cleanup (`event_retention_days`); health endpoint reports database status/uptime.
+- **Security/audit:** pairing rate limiting per IP and global with 429 + `Retry-After`; audit log persisted + `GET /api/v1/audit` covering pairing/device/interaction/prompt/recovery actions; hook idempotency dedupe (strong identifiers only) persisted in SQLite; explicit `SessionState::can_transition_to` graph used in hooks/recovery; persistence-failure handling for critical responses (revert in-memory interaction on save failure).
+- **Streaming:** durable resume backlog from SQLite for SSE and new WebSocket `/api/v1/ws` (snapshot/event/ping/pong/revoked frames, resume via `?since`/`Last-Event-ID`, revocation closes socket).
+- **Contract/docs:** `docs/openapi.yaml` (OpenAPI 3.0.3) + `crates/backend/tests/openapi_contract.rs`; `docs/API.md`, `docs/CONFIGURATION.md`, `docs/ARCHITECTURE.md`; README/AGENTS/status/plan/threat model/security/changelog/env updates.
+- **Demo:** `scripts/demo.ps1` isolates `CRC_DATA_DIR`/`CRC_LOG_DIR` under `%TEMP%\crc-demo`; persistent backend smoke run approved a real permission session successfully.
+- **Tests added:** `crates/backend/tests/step4.rs` (persistence/recovery across restart incl. device token, pairing code, dedupe, audit; dedupe/state graph; rate limit per-IP and global; WebSocket auth/snapshot/events/resume/ping/revocation; 505-event durable backlog over WebSocket and SSE), `openapi_contract.rs` (3 tests), config unit tests, shipped config template parse test.
 
 ## Verified commands
 
 - `cargo fmt --all --check` — pass.
 - `cargo clippy --workspace --all-targets -- -D warnings` — pass.
-- `cargo test --workspace` — 32 tests pass.
+- `cargo test --workspace` — 44 tests pass (7 lib unit/config, 1 automation, 6 hook_flow, 3 openapi_contract, 12 step3, 5 step4, 3 crc-hook unit, 7 hook relay).
 - `pwsh -File scripts/test-tooling.ps1` — 15 checks pass.
-- `pwsh -File scripts/security-check.ps1 -All -History` — pass.
-- `pwsh -File scripts/demo.ps1 -AutoDecision approve` / `reject` — pass.
+- `pwsh -File scripts/security-check.ps1 -All -History` — pass (re-run after commit).
+- `cargo audit` — pass (0 vulnerabilities/warnings; SQLx 0.9.1, libsqlite3-sys 0.39.1, yaml-rust2 for contract tests).
+- `pwsh -File scripts/demo.ps1 -AutoDecision approve` — pass with SQLite data/log dirs, health `database: ok`.
 
 ## Known limitations
 
-- All state is in memory (devices, pairing challenges, sessions, interactions, prompts). Backend restart loses pairings/pending state; hooks fall back to local prompts.
-- No pairing-attempt rate limiting yet; cookie is not `Secure` because the demo uses HTTP over Tailscale.
-- Prompt submission works only for the active/foreground Claude Desktop Code session and matches title + project folder (no reliable session-ID ↔ UI mapping yet; non-active session selection not implemented; minimized/locked behavior untested).
-- Combined live test of Desktop session with project hooks confirming a `crc-uia`-submitted prompt was not run; the pieces were verified separately (CLI hooks + remote permission loop; Desktop UIA + backend `CommandPromptSubmitter`; hook confirmation via automated tests).
-- `AskUserQuestion` and `ExitPlanMode` response protocols remain documented/runtime-string verified, not empirically exercised in an interactive Desktop session.
-- Web dashboard is interim; Flutter Android app with secure credential storage is Step 5.
-- Transcript reader, SQLite persistence, OpenAPI, WebSocket cursor stream, notifications, installer, doctor, release artifacts are pending later steps.
-- Two test sessions ("CRC desktop demo" and an earlier UIA probe session) were created in the local Claude Desktop sidebar during live verification and left for user removal.
+- Hook ingestion still uses loopback HTTP with a loopback peer check; authenticated local IPC (restricted Windows named pipe) is planned before production hardening.
+- SQLite is not encrypted at rest; protection relies on OS account/profile file permissions. Device token hashes and prompt text are stored in the database.
+- Pairing rate-limit counters and hook dedupe in-memory cache are per-process; dedupe keys are persisted, but rate-limit failure counters reset on restart.
+- Prompt submission only targets the active/foreground Claude Desktop Code session with title + project match (no session-ID ↔ UI mapping or non-active selection); minimized/locked behavior untested.
+- `AskUserQuestion` / `ExitPlanMode` response protocols remain documented/runtime-string verified, not empirically exercised in an interactive Desktop session.
+- Web dashboard remains interim; Flutter Android app with secure credential storage is Step 5.
+- Notifications, installer/startup, doctor/diagnostic export, release automation, OpenAPI-generated mobile models are later steps.
+- Test sessions created during Step 3 live verification (`CRC desktop demo` and an earlier UIA probe session) remain in the local Claude Desktop sidebar for user removal.
 
-## Next step priorities (Step 4)
+## Next step priorities (Step 5)
 
-1. SQLite persistence (SQLx migrations) for devices, pairing challenges, sessions, events, interactions, prompts, audit log; recovery after restart.
-2. Explicit persisted state machine/idempotent event processing and bounded queues.
-3. OpenAPI specification and WebSocket stream with resume cursors; API contract tests.
-4. Pairing rate limiting; configuration file + OS-convention data/config/log directories.
+1. Flutter Android application: dashboard, session view, permission/question interfaces, prompt composer, settings, pairing flow, secure credential storage, dark/light themes.
+2. Client connectivity to REST + WebSocket/SSE cursors with reconnect/resume; notification deep-link groundwork.
+3. Release APK build/signing configuration outside Git; widget/unit tests with mocked API.

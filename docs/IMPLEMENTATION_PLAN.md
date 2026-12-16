@@ -43,9 +43,15 @@ Still open feasibility gates (tracked in Step 3): interactive Desktop hook round
 
 Limitations (documented in `docs/FEASIBILITY.md`): state in memory; prompt submission only targets the active Desktop session with title+project matching (no session-ID ↔ UI mapping); combined Desktop hooks + UIA confirmation in the same session not exercised live; `AskUserQuestion`/`ExitPlanMode` still pending interactive Desktop validation; minimized/locked behavior untested; Flutter app pending.
 
-## Step 4 — Production backend
+## Step 4 — Production backend (done)
 
-- SQLite persistence (SQLx migrations, events, interactions, devices, prompts, prompt history), explicit state machine, idempotent event processing, crash recovery after restart, audit log, pairing rate limiting, configurable config/data/log locations, OpenAPI specification, WebSocket stream with cursors.
+- SQLite persistence (SQLx + embedded migration runner) for devices, pairing challenges, sessions, events, interactions, prompts, audit log, hook dedupe keys; WAL mode; crash-recovery rules (pending interactions expire, non-terminal prompts become uncertain, active sessions disconnect, recovery events/audit).
+- Explicit session state transition graph, persisted hook idempotency dedupe, audit log + endpoint, pairing rate limiting per IP and global (429 + Retry-After).
+- Config precedence defaults < TOML file < env < CLI (`--config`), OS-convention config/data/log directories, daily rolling tracing logs with stdout, graceful shutdown.
+- OpenAPI 3.0 specification (`docs/openapi.yaml`), API/architecture/configuration docs, contract tests, WebSocket `/api/v1/ws` and durable SSE resume cursors beyond the in-memory ring.
+- Tests: persistence/recovery across restart, dedupe, rate limit, audit, WebSocket auth/snapshot/events/resume/revocation, 505-event durable backlog, OpenAPI contract, config precedence/templates. Live demo smoke with persistent backend passed.
+
+Remaining backend limitations (tracked in `docs/IMPLEMENTATION_STATUS.md`): loopback HTTP hook ingest (authenticated named pipe planned), no encryption at rest, no pairing rate-limit persistence across restarts, active-session-only prompt submission, interactive Desktop hook validation pending.
 
 ## Step 5 — Android application (Flutter)
 

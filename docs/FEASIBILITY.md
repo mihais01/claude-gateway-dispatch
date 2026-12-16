@@ -47,6 +47,11 @@ Other deployments will have different versions. Version-aware behavior and compa
 | UIA behavior when Desktop is minimized / backgrounded / behind another app | NOT_TESTED | `crc-uia` refuses when the window/composer reports offscreen; minimized behavior not exercised. |
 | Locked-screen behavior (E2E-026) | NOT_TESTED | Must be investigated before promising unattended operation; never bypass Windows lock screen. |
 | Remote permission approve/reject from Android app | NOT_IMPLEMENTED | Verified through the web dashboard/API with a simulated paired device; Flutter app is a later step. |
+| SQLite persistence and restart recovery | VERIFIED | Step 4 tests: sessions/events/devices/pairing codes/prompts/interactions/audit/dedupe survive restart; pending interactions expire, active prompts become `DELIVERY_UNCERTAIN`, active sessions become `DISCONNECTED`, sequence continues. |
+| Durable event cursors (SSE + WebSocket) | VERIFIED | Automated test generates 505 events (> 500-event ring) and resumes 505 events from SQLite over both WebSocket and SSE; WebSocket auth/resume/ping/revocation tested. |
+| Pairing rate limiting | VERIFIED | Per-IP and global failed-attempt limits return 429 with `Retry-After`; different IPs remain allowed; audit records `pairing.rate_limited`. |
+| Hook idempotency dedupe | VERIFIED | Duplicate payloads with `prompt_id`/`tool_use_id` are ignored (including after restart); events without strong identifiers are never deduped. |
+| OpenAPI contract | VERIFIED | `docs/openapi.yaml` parsed and checked against the implemented operation list, security schemes, path parameters, and schemas by `openapi_contract.rs`. |
 
 ## Step 3 empirical evidence (sanitized)
 
@@ -76,7 +81,13 @@ Other deployments will have different versions. Version-aware behavior and compa
 
 `crates/backend/tests/automation.rs` exercises `CommandPromptSubmitter` against synthetic Windows command shims for submitted, uncertain, failed, unknown-status, non-JSON stderr failure, silent-success, and missing-executable outcomes.
 
-## Open questions for Step 4+
+## Step 4 backend verification (sanitized)
+
+- SQLite persistence/recovery: integration test restarts a persistent state on the same database file; token auth, pairing challenge completion, audit log, and dedupe keys survive; pending interaction expires and becomes unapprovable; SENDING prompt becomes `DELIVERY_UNCERTAIN`.
+- Durable resume: 505 Notification hook events persisted; WebSocket `?since=0` and SSE `?since=0` snapshots both returned 505 backlog events (exceeding the 500-event in-memory ring).
+- Live demo smoke with persistent backend (`scripts/demo.ps1 -AutoDecision approve`): DB and log files written under isolated `%TEMP%\crc-demo`; `/api/v1/health` reported `"database":"ok"`; real permission session approved via authenticated remote API.
+
+## Open questions for Step 5+
 
 1. Reliable mapping between hook `session_id` and Claude Desktop UI sessions (including non-active sessions) without relying on titles.
 2. Interactive Desktop validation of `PermissionRequest`, `AskUserQuestion`, and `ExitPlanMode` hooks with project hooks installed by the future installer.

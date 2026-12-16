@@ -29,9 +29,9 @@ Do not include live API keys, tokens, private keys, personal email addresses, pr
 
 ## Known security limitations (current pre-release state)
 
-- State (devices, pairing challenges, sessions, interactions, prompts) is **in memory** in the Step 3 slice; restarting the backend clears devices and pending state. Do not expose the remote listener beyond loopback/Tailscale; no port forwarding or Tailscale Funnel.
-- Remote APIs require a paired device token (Bearer header or HttpOnly cookie), but there is no pairing-attempt rate limiting yet. The cookie has no `Secure` flag because the private transport is HTTP over Tailscale.
-- Hook ingestion is restricted to the loopback listener plus a loopback peer check. Authenticated local IPC (restricted named pipe) is planned before production use.
+- State is persisted in a local SQLite database under the OS data directory and is **not encrypted at rest**; protect it with OS account/profile permissions. It contains device token hashes, session metadata, prompts, interactions, and audit entries. Do not expose the remote listener beyond loopback/Tailscale; no port forwarding or Tailscale Funnel.
+- Remote APIs require a paired device token (Bearer header or HttpOnly cookie). Failed pairing attempts are rate limited per IP and globally (attempt counters reset on backend restart). The cookie has no `Secure` flag because the private transport is HTTP over Tailscale.
+- Hook ingestion still uses loopback HTTP plus a loopback peer check. Authenticated local IPC (restricted named pipe) is planned before production use.
 - Remote permission approval is implemented and verified for `PermissionRequest`; `AskUserQuestion` and `ExitPlanMode` remote answering are not implemented/verified yet. Persistent permission changes (`updatedPermissions`) are deliberately not offered. Remote approvals never auto-approve on timeout, expiry, or backend failure.
 - `crc-uia` prompt submission currently only targets the **active** Claude Desktop Code session after verifying title and project folder; it refuses non-matching targets, offscreen windows, and non-empty local drafts. Minimized/locked-workstation behavior is not yet tested and Windows security boundaries must never be bypassed.
 - Notifications (when added) carry no authority: a notification URL or action alone must never authorize command execution. Feasibility findings and limitations are tracked in [docs/FEASIBILITY.md](docs/FEASIBILITY.md).
