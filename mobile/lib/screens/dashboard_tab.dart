@@ -1,0 +1,338 @@
+import 'package:flutter/material.dart';
+
+import '../app_scope.dart';
+import '../models/models.dart';
+import '../utils/format.dart';
+import '../widgets/common.dart';
+import 'session_screen.dart';
+
+enum _SessionFilter { all, running, waiting, completed, failed }
+
+class DashboardTab extends StatefulWidget {
+  const DashboardTab({super.key, required this.onOpenApprovals});
+
+  final VoidCallback onOpenApprovals;
+
+  @override
+  State<DashboardTab> createState() => _DashboardTabState();
+}
+
+class _DashboardTabState extends State<DashboardTab> {
+  _SessionFilter _filter = _SessionFilter.all;
+
+  bool _matches(Session session) {
+    return switch (_filter) {
+      _SessionFilter.all => true,
+      _SessionFilter.running => session.state == SessionState.running,
+      _SessionFilter.waiting => session.state.isWaiting,
+      _SessionFilter.completed =>
+        session.state == SessionState.completed || session.state == SessionState.idle,
+      _SessionFilter.failed => session.state == SessionState.failed ||
+          session.state == SessionState.interrupted ||
+          session.state == SessionState.disconnected,
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = AppScope.of(context);
+    final sessions = controller.sessions.where(_matches).toList();
+    final pending = controller.pendingInteractions.length;
+    final running = controller.sessions
+        .where((session) => session.state == SessionState.running)
+        .length;
+    final waiting = controller.sessions
+        .where((session) => session.state.isWaiting)
+        .length;
+    final scheme = Theme.of(context).colorScheme;
+
+    return RefreshIndicator(
+      onRefresh: () async {
+        await controller.refreshAll();
+      },
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: _StatCard(label: 'Sessions', value: '${controller.sessions.length}'),
+              ),
+              const SizedBox(width: 10),
+              Expanded(child: _StatCard(label: 'Running', value: '$running')),
+              const SizedBox(width: 10),
+              Expanded(child: _StatCard(label: 'Waiting', value: '$waiting')),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _StatCard(
+                  label: 'Pending',
+                  value: '$pending',
+                  highlight: pending > 0,
+                ),
+              ),
+            ],
+          ),
+          if (pending > 0) ...[
+            const SizedBox(height: 14),
+            Card(
+              key: const Key('dashboard-pending-card'),
+              color: scheme.tertiaryContainer,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(16),
+                onTap: widget.onOpenApprovals,
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Row(
+                    children: [
+                      Icon(Icons.gpp_maybe_outlined,
+                          color: scheme.onTertiaryContainer),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          '$pending permission request${pending == 1 ? '' : 's'} waiting for your decision',
+                          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                color: scheme.onTertiaryContainer,
+                                fontWeight: FontWeight.w600,
+                              ),
+                        ),
+                      ),
+                      Icon(Icons.chevron_right, color: scheme.onTertiaryContainer),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 16),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final filter in _SessionFilter.values)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      key: Key('filter-${filter.name}'),
+                      label: Text(switch (filter) {
+                        _SessionFilter.all => 'All',
+                        _SessionFilter.running => 'Running',
+                        _SessionFilter.waiting => 'Waiting',
+                        _SessionFilter.completed => 'Completed',
+                        _SessionFilter.failed => 'Failed',
+                      }),
+                      selected: _filter == filter,
+                      onSelected: (_) => setState(() => _filter = filter),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          if (controller.backgroundError != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: ErrorBanner(controller.backgroundError!),
+            ),
+          if (sessions.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 24),
+              child: EmptyState(
+                icon: Icons.terminal_outlined,
+                title: controller.sessions.isEmpty
+                    ? 'No sessions yet'
+                    : 'No sessions match this filter',
+                message: controller.sessions.isEmpty
+                    ? 'Start a Claude Code session on the workstation with hooks active.'
+                    : null,
+              ),
+            )
+          else
+            for (final session in sessions)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: _SessionCard(
+                  session: session,
+                  pending: controller.interactionsForSession(session.id).isNotEmpty,
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => SessionScreen(sessionId: session.id),
+                      ),
+                    );
+                  },
+                ),
+              ),
+        ],
+      ),
+    );
+  }
+}
+
+class _StatCard extends StatelessWidget {
+  const _StatCard({
+    required this.label,
+    required this.value,
+    this.highlight = false,
+  });
+
+  final String label;
+  final String value;
+  final bool highlight;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              label.toUpperCase(),
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: highlight ? scheme.tertiary : scheme.onSurfaceVariant,
+                    letterSpacing: 0.4,
+                  ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              value,
+              style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: highlight ? scheme.tertiary : scheme.onSurface,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SessionCard extends StatelessWidget {
+  const _SessionCard({
+    required this.session,
+    required this.pending,
+    required this.onTap,
+  });
+
+  final Session session;
+  final bool pending;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Card(
+      key: Key('session-card-${session.id}'),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Text(
+                      session.project.isEmpty ? 'unknown-project' : session.project,
+                      style: theme.textTheme.titleSmall
+                          ?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  SessionStateBadge(session.state),
+                ],
+              ),
+              if (session.title.isNotEmpty) ...[
+                const SizedBox(height: 3),
+                Text(session.title, style: theme.textTheme.bodyMedium),
+              ],
+              if (session.cwd.isNotEmpty) ...[
+                const SizedBox(height: 3),
+                Text(
+                  session.cwd,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    fontFamily: 'monospace',
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+              if (pending) ...[
+                const SizedBox(height: 8),
+                StatusBadge(
+                  label: 'PERMISSION NEEDED',
+                  color: scheme.tertiary,
+                  icon: Icons.gpp_maybe_outlined,
+                ),
+              ],
+              if (session.currentTool != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  'Tool: ${session.currentTool}',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    fontFamily: 'monospace',
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+              if (session.lastPrompt.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'Prompt',
+                  style: theme.textTheme.labelSmall
+                      ?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+                Text(
+                  session.lastPrompt,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall,
+                ),
+              ],
+              if (session.lastAssistant.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Text(
+                  'Latest response',
+                  style: theme.textTheme.labelSmall
+                      ?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+                Text(
+                  session.lastAssistant,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall,
+                ),
+              ],
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Text(
+                    'session ${session.shortId}',
+                    style: theme.textTheme.bodySmall
+                        ?.copyWith(color: scheme.onSurfaceVariant),
+                  ),
+                  const Spacer(),
+                  Text(
+                    'active ${formatRelative(session.lastActivity)}',
+                    style: theme.textTheme.bodySmall
+                        ?.copyWith(color: scheme.onSurfaceVariant),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
