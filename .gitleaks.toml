@@ -1,0 +1,62 @@
+title = "Gitleaks configuration for Claude Remote Control"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Generated build output and VCS metadata are not published"
+paths = [
+  '''(^|/)target/''',
+  '''^\.git/''',
+  '''^mobile/build/''',
+]
+
+[[rules]]
+id = "crc-private-ipv4"
+description = "Private or Tailscale IPv4 address from a real environment"
+regex = '''(?:^|[^0-9.])(?:(?:10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})|(?:192\.168\.[0-9]{1,3}\.[0-9]{1,3})|(?:172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})|(?:100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}))(?:[^0-9.]|$)'''
+[[rules.allowlists]]
+description = "Synthetic address used by the hook ingestion rejection test"
+paths = ['''^crates/backend/tests/hook_flow\.rs$''']
+regexTarget = "match"
+regexes = ['''192\.168\.1\.50''']
+
+[[rules]]
+id = "crc-windows-user-path"
+description = "Windows path containing a user profile directory name"
+regex = '''[A-Za-z]:[/\\]{1,2}Users[/\\]{1,2}[A-Za-z0-9._-]+'''
+[[rules.allowlists]]
+description = "Documentation placeholders"
+regexTarget = "match"
+regexes = [
+  '''[A-Za-z]:[/\\]{1,2}Users[/\\]{1,2}(?:<[^>]+>|Public|Default|user|username|demo|example|\$)''',
+]
+
+[[rules]]
+id = "crc-unix-home-path"
+description = "Unix home directory path containing a user name"
+regex = '''/(?:home|Users)/[A-Za-z0-9._-]+/'''
+[[rules.allowlists]]
+description = "Documentation placeholders"
+regexTarget = "match"
+regexes = [
+  '''/(?:home|Users)/(?:user|username|you|example|demo|\.\.\.|<[^>]+>)/''',
+]
+
+[[rules]]
+id = "crc-personal-email"
+description = "Email address; use GitHub noreply or example domains in a public repository"
+regex = '''[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'''
+[[rules.allowlists]]
+description = "GitHub noreply and documentation example addresses"
+regexTarget = "match"
+regexes = [
+  '''[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)?users\.noreply\.github\.com$''',
+  '''[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)?example\.(?:com|org|net|invalid)$''',
+  '''[A-Za-z0-9._%+-]+@noreply\.github\.com$''',
+]
+
+[[rules]]
+id = "crc-tailnet-hostname"
+description = "Tailscale MagicDNS hostname from a real tailnet"
+regex = '''[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.ts\.net'''
