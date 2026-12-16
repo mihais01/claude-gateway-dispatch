@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Claude Remote Control · Demo</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f7f6f3;
+    --surface: #ffffff;
+    --surface-2: #f0efeb;
+    --border: #e2e0d9;
+    --text: #1f1e1c;
+    --muted: #6b6862;
+    --accent: #c96442;
+    --accent-soft: #f6e7e1;
+    --ok: #2f7d4f;
+    --ok-soft: #e3f3ea;
+    --warn: #9a6700;
+    --warn-soft: #fbf0d9;
+    --err: #b42318;
+    --err-soft: #fbe5e3;
+    --info: #2b5f9e;
+    --info-soft: #e4eefb;
+    --mono: ui-monospace, "Cascadia Code", "Cascadia Mono", Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161514;
+      --surface: #1f1e1c;
+      --surface-2: #282623;
+      --border: #34312d;
+      --text: #eeece7;
+      --muted: #a39e96;
+      --accent: #e08563;
+      --accent-soft: #3a2820;
+      --ok: #6fcf97;
+      --ok-soft: #1c3527;
+      --warn: #e3b341;
+      --warn-soft: #3a2e14;
+      --err: #f97066;
+      --err-soft: #3d1f1c;
+      --info: #7cb3f0;
+      --info-soft: #1b2c42;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 15px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 20px 16px 48px; }
+  header.top {
+    display: flex; align-items: flex-start; justify-content: space-between;
+    gap: 12px; flex-wrap: wrap; margin-bottom: 18px;
+  }
+  .brand h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
+  .brand .dot-logo { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); display: inline-block; }
+  .brand p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--border); background: var(--surface); white-space: nowrap;
+  }
+  .pill .ind { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .pill.live .ind { background: var(--ok); }
+  .pill.connecting .ind { background: var(--warn); }
+  .demo-note {
+    margin: 0 0 18px; padding: 10px 12px; border-radius: 10px;
+    background: var(--warn-soft); color: var(--text); font-size: 12.5px;
+    border: 1px solid var(--border);
+  }
+  .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 18px; }
+  .stat {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px 12px;
+  }
+  .stat .label { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .stat .value { font-size: 22px; font-weight: 650; line-height: 1.2; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+  @media (max-width: 860px) {
+    .grid { grid-template-columns: 1fr; }
+    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  section.panel {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    padding: 14px; min-width: 0;
+  }
+  .panel-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 10px; }
+  .panel-head h2 { margin: 0; font-size: 14px; font-weight: 650; letter-spacing: 0.01em; }
+  .panel-head span { color: var(--muted); font-size: 12px; }
+  .empty {
+    color: var(--muted); font-size: 13px; text-align: center; padding: 26px 12px;
+    border: 1px dashed var(--border); border-radius: 10px;
+  }
+  .session {
+    border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 10px;
+    background: var(--surface); min-width: 0;
+  }
+  .session:last-child { margin-bottom: 0; }
+  .session .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .session .project { font-weight: 650; font-size: 14px; overflow-wrap: anywhere; }
+  .session .title { font-size: 13.5px; margin-top: 2px; overflow-wrap: anywhere; }
+  .session .cwd { font-family: var(--mono); font-size: 11.5px; color: var(--muted); margin-top: 3px; overflow-wrap: anywhere; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 650; letter-spacing: 0.02em; white-space: nowrap;
+    background: var(--surface-2); color: var(--muted);
+  }
+  .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .badge.running { background: var(--info-soft); color: var(--info); }
+  .badge.waiting_for_permission, .badge.waiting_for_user_input, .badge.waiting_for_plan_approval { background: var(--warn-soft); color: var(--warn); }
+  .badge.completed, .badge.idle { background: var(--ok-soft); color: var(--ok); }
+  .badge.failed, .badge.interrupted, .badge.disconnected { background: var(--err-soft); color: var(--err); }
+  .badge.closed, .badge.unknown, .badge.starting { background: var(--surface-2); color: var(--muted); }
+  .kv { margin-top: 8px; display: grid; gap: 5px; }
+  .kv .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .kv .v { font-size: 13px; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .kv .v.mono { font-family: var(--mono); font-size: 12px; }
+  .pending {
+    margin-top: 8px; padding: 8px 10px; border-radius: 9px;
+    background: var(--warn-soft); border: 1px solid var(--border); font-size: 12.5px;
+  }
+  .meta { color: var(--muted); font-size: 11.5px; margin-top: 8px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .events { display: flex; flex-direction: column; gap: 8px; max-height: 640px; overflow-y: auto; padding-right: 2px; }
+  .event { border: 1px solid var(--border); border-radius: 10px; padding: 9px 10px; background: var(--surface); min-width: 0; }
+  .event .hline { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .event .time { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-left: auto; white-space: nowrap; }
+  .event .kind {
+    font-family: var(--mono); font-size: 10.5px; font-weight: 650; padding: 1px 6px; border-radius: 5px;
+    background: var(--accent-soft); color: var(--accent); white-space: nowrap;
+  }
+  .event .sess { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+  .event .summary { font-size: 13px; margin-top: 4px; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .event details { margin-top: 5px; }
+  .event details summary { cursor: pointer; font-size: 11.5px; color: var(--muted); user-select: none; }
+  .event pre {
+    margin: 6px 0 0; padding: 8px; border-radius: 7px; background: var(--surface-2);
+    font-family: var(--mono); font-size: 11px; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
+    max-height: 220px; overflow-y: auto;
+  }
+  footer { margin-top: 20px; color: var(--muted); font-size: 11.5px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="brand">
+      <h1><span class="dot-logo"></span>Claude Remote Control</h1>
+      <p>Step 1 demo · live view of Claude Code hook events</p>
+    </div>
+    <span id="conn" class="pill connecting"><span class="ind"></span><span id="conn-text">Connecting…</span></span>
+  </header>
+
+  <p class="demo-note">
+    Read-only demo. Events come from real Claude Code hooks through <code>crc-hook</code> → <code>crc-backend</code> → SSE.
+    No authentication yet: this instance listens only on loopback and the Tailscale interface.
+  </p>
+
+  <div class="stats">
+    <div class="stat"><div class="label">Sessions</div><div class="value" id="stat-sessions">0</div></div>
+    <div class="stat"><div class="label">Running</div><div class="value" id="stat-running">0</div></div>
+    <div class="stat"><div class="label">Waiting</div><div class="value" id="stat-waiting">0</div></div>
+    <div class="stat"><div class="label">Events</div><div class="value" id="stat-events">0</div></div>
+  </div>
+
+  <div class="grid">
+    <section class="panel">
+      <div class="panel-head"><h2>Sessions</h2><span id="sessions-count"></span></div>
+      <div id="sessions"></div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Live events</h2><span id="events-count"></span></div>
+      <div id="events" class="events"></div>
+    </section>
+  </div>
+
+  <footer>Claude Remote Control · independent open-source project, not affiliated with Anthropic</footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  const state = { sessions: [], events: [], cursor: 0, seen: new Set(), refreshTimer: null };
+  const $ = (id) => document.getElementById(id);
+
+  function esc(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+
+  function fmtTime(ms) {
+    const d = new Date(ms);
+    const now = Date.now();
+    const diff = Math.max(0, now - ms);
+    if (diff < 60000) return Math.floor(diff / 1000) + "s ago";
+    if (diff < 3600000) return Math.floor(diff / 60000) + "m ago";
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+
+  function absTime(ms) {
+    return new Date(ms).toLocaleString();
+  }
+
+  function stateLabel(s) {
+    return String(s || "unknown").replace(/_/g, " ");
+  }
+
+  function stateClass(s) {
+    return String(s || "unknown").toLowerCase();
+  }
+
+  function renderSessions() {
+    const el = $("sessions");
+    document.getElementById("stat-sessions").textContent = String(state.sessions.length);
+    document.getElementById("stat-running").textContent = String(state.sessions.filter(s => s.state === "RUNNING").length);
+    document.getElementById("stat-waiting").textContent = String(state.sessions.filter(s => String(s.state).startsWith("WAITING_")).length);
+    $("sessions-count").textContent = state.sessions.length + " tracked";
+    if (!state.sessions.length) {
+      el.innerHTML = '<div class="empty">No sessions yet. Start a Claude Code session with the demo hooks active.</div>';
+      return;
+    }
+    el.innerHTML = state.sessions.map((s) => {
+      const pending = s.pending_interaction
+        ? `<div class="pending"><strong>Pending ${esc(s.pending_interaction.kind)}</strong> · ${esc(s.pending_interaction.tool_name)}<br>${esc(s.pending_interaction.summary)}</div>`
+        : "";
+      const tool = s.current_tool ? `<div class="kv"><div class="k">Current tool</div><div class="v mono">${esc(s.current_tool)}</div></div>` : "";
+      const prompt = s.last_prompt ? `<div class="kv"><div class="k">Last prompt</div><div class="v">${esc(s.last_prompt.length > 220 ? s.last_prompt.slice(0, 220) + "…" : s.last_prompt)}</div></div>` : "";
+      const reply = s.last_assistant ? `<div class="kv"><div class="k">Last response</div><div class="v">${esc(s.last_assistant.length > 280 ? s.last_assistant.slice(0, 280) + "…" : s.last_assistant)}</div></div>` : "";
+      return `<article class="session">
+        <div class="row">
+          <div class="project">${esc(s.project || "unknown-project")}</div>
+          <span class="badge ${stateClass(s.state)}">${esc(stateLabel(s.state))}</span>
+        </div>
+        <div class="title">${esc(s.title || "")}</div>
+        <div class="cwd">${esc(s.cwd || "")}</div>
+        ${pending}${tool}${prompt}${reply}
+        <div class="meta"><span>session ${esc(String(s.id).slice(0, 8))}</span><span title="${esc(absTime(s.last_activity))}">active ${esc(fmtTime(s.last_activity))}</span></div>
+      </article>`;
+    }).join("");
+  }
+
+  function renderEvents() {
+    const el = $("events");
+    $("stat-events").textContent = String(state.events.length);
+    $("events-count").textContent = state.events.length ? "newest first" : "";
+    if (!state.events.length) {
+      el.innerHTML = '<div class="empty">Events will stream here as Claude works.</div>';
+      return;
+    }
+    el.innerHTML = state.events.slice(0, 150).map((e) => {
+      const sess = state.sessions.find(s => s.id === e.session_id);
+      const label = sess ? (sess.project + " · " + String(e.session_id).slice(0, 8)) : "session " + String(e.session_id).slice(0, 8);
+      const detail = e.detail
+        ? `<details><summary>details</summary><pre>${esc(JSON.stringify(e.detail, null, 2))}</pre></details>`
+        : "";
+      return `<div class="event">
+        <div class="hline">
+          <span class="kind">${esc(e.kind)}</span>
+          <span class="sess">${esc(label)}</span>
+          <span class="time" title="${esc(absTime(e.ts_ms))}">${esc(fmtTime(e.ts_ms))}</span>
+        </div>
+        <div class="summary">${esc(e.summary)}</div>
+        ${detail}
+      </div>`;
+    }).join("");
+  }
+
+  function render() { renderSessions(); renderEvents(); }
+
+  function addEvent(ev) {
+    if (!ev || typeof ev.seq !== "number") return;
+    if (state.seen.has(ev.seq)) return;
+    state.seen.add(ev.seq);
+    state.events.unshift(ev);
+    state.events.sort((a, b) => b.seq - a.seq);
+    if (state.events.length > 500) state.events.length = 500;
+    if (ev.seq > state.cursor) state.cursor = ev.seq;
+    renderEvents();
+    // Session cards need the updated session snapshot; debounce the refetch.
+    if (!state.refreshTimer) {
+      state.refreshTimer = setTimeout(() => {
+        state.refreshTimer = null;
+        refreshSessions();
+      }, 120);
+    }
+  }
+
+  async function refreshSessions() {
+    try {
+      const res = await fetch("/api/v1/sessions", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.sessions)) {
+        state.sessions = data.sessions;
+        renderSessions();
+      }
+    } catch (_) { /* SSE reconnect handles transient loss */ }
+  }
+
+  function setConn(kind, text) {
+    const el = $("conn");
+    el.className = "pill " + kind;
+    $("conn-text").textContent = text;
+  }
+
+  function connect() {
+    setConn("connecting", "Connecting…");
+    const es = new EventSource("/api/v1/events?since=" + state.cursor);
+    es.onopen = () => setConn("live", "Live");
+    es.onerror = () => setConn("connecting", "Reconnecting…");
+    es.addEventListener("snapshot", (msg) => {
+      try {
+        const snap = JSON.parse(msg.data);
+        state.sessions = Array.isArray(snap.sessions) ? snap.sessions : [];
+        const incoming = Array.isArray(snap.events) ? snap.events : [];
+        state.events = [];
+        state.seen = new Set();
+        state.cursor = 0;
+        for (const ev of incoming) {
+          if (!state.seen.has(ev.seq)) { state.seen.add(ev.seq); state.events.push(ev); }
+          if (ev.seq > state.cursor) state.cursor = ev.seq;
+        }
+        if (typeof snap.cursor === "number" && snap.cursor > state.cursor) state.cursor = snap.cursor;
+        state.events.sort((a, b) => b.seq - a.seq);
+        render();
+      } catch (_) {}
+    });
+    es.addEventListener("event", (msg) => {
+      try { addEvent(JSON.parse(msg.data)); } catch (_) {}
+    });
+    es.addEventListener("resync", () => {
+      es.close();
+      state.cursor = 0; state.seen = new Set();
+      connect();
+    });
+  }
+
+  render();
+  refreshSessions();
+  connect();
+  setInterval(() => { if (state.sessions.length) renderSessions(); }, 15000);
+})();
+</script>
+</body>
+</html>

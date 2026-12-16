@@ -1,0 +1,50 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Local runtime data, secrets, databases, logs
+*.db
+*.sqlite
+*.sqlite3
+*.log
+/.env
+.env.local
+/config/local.toml
+/config/secrets/
+/secrets/
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+
+# Android signing and local SDK config
+*.jks
+*.keystore
+mobile/android/key.properties
+mobile/android/local.properties
+mobile/android/app/google-services.json
+
+# Flutter / Dart
+mobile/.dart_tool/
+mobile/.flutter-plugins
+mobile/.flutter-plugins-dependencies
+mobile/.packages
+mobile/build/
+mobile/.pub-cache/
+mobile/.pub/
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local captures, screenshots, temp files
+/tmp/
+/captures/
+*.tmp
+
+# Local Claude Code settings (keep shared dev config like .claude/launch.json trackable)
+.claude/settings.local.json
