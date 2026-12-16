@@ -215,9 +215,26 @@ try {
             if ($LASTEXITCODE -ne 0) { $issues.Add('gitleaks: potential secret in staged changes') }
         }
         if ($All) {
-            Write-Host 'secret-scan: gitleaks working tree'
-            & $gitleaks dir . @globalArgs | Out-Host
-            if ($LASTEXITCODE -ne 0) { $issues.Add('gitleaks: potential secret in working tree') }
+            Write-Host 'secret-scan: gitleaks working tree (publishable files only)'
+            # Export tracked + untracked non-ignored files to a clean temporary tree so
+            # ignored local artifacts (build output, key.properties, local.properties,
+            # .dart_tool, databases) are never scanned as if they were publishable.
+            $scanRoot = Join-Path $env:TEMP ("crc-gitleaks-tree-" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Force -Path $scanRoot | Out-Null
+            try {
+                foreach ($file in @(Get-TargetFiles)) {
+                    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+                    $dest = Join-Path $scanRoot $file
+                    $parent = Split-Path -Parent $dest
+                    if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+                    Copy-Item -LiteralPath $file -Destination $dest -Force
+                }
+                & $gitleaks dir $scanRoot @globalArgs | Out-Host
+                if ($LASTEXITCODE -ne 0) { $issues.Add('gitleaks: potential secret in working tree') }
+            }
+            finally {
+                Remove-Item -Recurse -Force -Path $scanRoot -ErrorAction SilentlyContinue
+            }
         }
         if ($History) {
             Write-Host 'secret-scan: gitleaks git history'
