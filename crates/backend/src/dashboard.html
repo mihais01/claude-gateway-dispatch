@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Claude Remote Control · Demo</title>
+<title>Claude Remote Control</title>
 <style>
   :root {
     color-scheme: light dark;
@@ -47,6 +47,7 @@
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html, body { margin: 0; padding: 0; }
   body {
     background: var(--bg);
@@ -57,121 +58,182 @@
     -webkit-font-smoothing: antialiased;
   }
   .wrap { max-width: 1120px; margin: 0 auto; padding: 20px 16px 48px; }
-  header.top {
-    display: flex; align-items: flex-start; justify-content: space-between;
-    gap: 12px; flex-wrap: wrap; margin-bottom: 18px;
-  }
+  header.top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
   .brand h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
   .brand .dot-logo { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); display: inline-block; }
   .brand p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+  .header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
-    border: 1px solid var(--border); background: var(--surface); white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600; border: 1px solid var(--border); background: var(--surface); white-space: nowrap;
   }
   .pill .ind { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
   .pill.live .ind { background: var(--ok); }
   .pill.connecting .ind { background: var(--warn); }
+  .pill.neutral { color: var(--muted); }
   .demo-note {
-    margin: 0 0 18px; padding: 10px 12px; border-radius: 10px;
-    background: var(--warn-soft); color: var(--text); font-size: 12.5px;
-    border: 1px solid var(--border);
+    margin: 0 0 18px; padding: 10px 12px; border-radius: 10px; background: var(--warn-soft);
+    color: var(--text); font-size: 12.5px; border: 1px solid var(--border);
   }
   .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 18px; }
-  .stat {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
-    padding: 10px 12px;
-  }
+  .stat { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; }
   .stat .label { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
   .stat .value { font-size: 22px; font-weight: 650; line-height: 1.2; margin-top: 2px; font-variant-numeric: tabular-nums; }
   .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
-  @media (max-width: 860px) {
-    .grid { grid-template-columns: 1fr; }
-    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  }
-  section.panel {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
-    padding: 14px; min-width: 0;
-  }
-  .panel-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 10px; }
+  @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  section.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 14px; min-width: 0; }
+  section.panel + section.panel { margin-top: 16px; }
+  .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
   .panel-head h2 { margin: 0; font-size: 14px; font-weight: 650; letter-spacing: 0.01em; }
   .panel-head span { color: var(--muted); font-size: 12px; }
-  .empty {
-    color: var(--muted); font-size: 13px; text-align: center; padding: 26px 12px;
-    border: 1px dashed var(--border); border-radius: 10px;
+  .empty { color: var(--muted); font-size: 13px; text-align: center; padding: 22px 12px; border: 1px dashed var(--border); border-radius: 10px; }
+  .btn {
+    border: 1px solid var(--border); background: var(--surface); color: var(--text); padding: 7px 12px; border-radius: 9px;
+    font-size: 13px; font-weight: 600; cursor: pointer; font-family: inherit; line-height: 1.3;
   }
-  .session {
-    border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 10px;
-    background: var(--surface); min-width: 0;
+  .btn:hover:not(:disabled) { border-color: var(--muted); }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn.primary { background: var(--ok); border-color: var(--ok); color: #fff; }
+  @media (prefers-color-scheme: dark) { .btn.primary { color: #0f1a13; } }
+  .btn.danger { background: var(--err); border-color: var(--err); color: #fff; }
+  .btn.small { padding: 4px 8px; font-size: 12px; border-radius: 7px; }
+  .btn.ghost { background: transparent; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 650; letter-spacing: 0.02em; white-space: nowrap; background: var(--surface-2); color: var(--muted);
   }
+  .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .badge.running, .badge.sending, .badge.queued { background: var(--info-soft); color: var(--info); }
+  .badge.waiting_for_permission, .badge.waiting_for_user_input, .badge.waiting_for_plan_approval,
+  .badge.pending, .badge.submitted, .badge.delivery_uncertain { background: var(--warn-soft); color: var(--warn); }
+  .badge.completed, .badge.idle, .badge.confirmed, .badge.approved { background: var(--ok-soft); color: var(--ok); }
+  .badge.failed, .badge.interrupted, .badge.disconnected, .badge.rejected { background: var(--err-soft); color: var(--err); }
+  .badge.closed, .badge.unknown, .badge.starting, .badge.expired, .badge.cancelled { background: var(--surface-2); color: var(--muted); }
+  .interaction {
+    border: 1px solid var(--border); border-left: 4px solid var(--warn); border-radius: 12px; padding: 12px;
+    margin-bottom: 10px; background: var(--surface); min-width: 0;
+  }
+  .interaction:last-child { margin-bottom: 0; }
+  .interaction .ihead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .interaction .tool { font-family: var(--mono); font-size: 12px; font-weight: 650; background: var(--warn-soft); color: var(--warn); padding: 1px 7px; border-radius: 6px; }
+  .interaction .where { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  .interaction .summary { font-size: 13.5px; margin: 6px 0 0; overflow-wrap: anywhere; }
+  .interaction pre, .prompt-item pre {
+    margin: 8px 0 0; padding: 9px; border-radius: 8px; background: var(--surface-2); font-family: var(--mono);
+    font-size: 11.5px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow-y: auto;
+  }
+  .interaction .meta { color: var(--muted); font-size: 11.5px; margin-top: 7px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .interaction textarea, .composer textarea {
+    width: 100%; margin-top: 8px; border: 1px solid var(--border); border-radius: 9px; background: var(--bg); color: var(--text);
+    padding: 8px 9px; font: inherit; font-size: 13px; resize: vertical; min-height: 38px;
+  }
+  .interaction .actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; align-items: center; }
+  .inline-error { color: var(--err); font-size: 12.5px; margin-top: 6px; }
+  .session { border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 10px; background: var(--surface); min-width: 0; }
   .session:last-child { margin-bottom: 0; }
   .session .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   .session .project { font-weight: 650; font-size: 14px; overflow-wrap: anywhere; }
   .session .title { font-size: 13.5px; margin-top: 2px; overflow-wrap: anywhere; }
   .session .cwd { font-family: var(--mono); font-size: 11.5px; color: var(--muted); margin-top: 3px; overflow-wrap: anywhere; }
-  .badge {
-    display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
-    font-size: 11px; font-weight: 650; letter-spacing: 0.02em; white-space: nowrap;
-    background: var(--surface-2); color: var(--muted);
-  }
-  .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-  .badge.running { background: var(--info-soft); color: var(--info); }
-  .badge.waiting_for_permission, .badge.waiting_for_user_input, .badge.waiting_for_plan_approval { background: var(--warn-soft); color: var(--warn); }
-  .badge.completed, .badge.idle { background: var(--ok-soft); color: var(--ok); }
-  .badge.failed, .badge.interrupted, .badge.disconnected { background: var(--err-soft); color: var(--err); }
-  .badge.closed, .badge.unknown, .badge.starting { background: var(--surface-2); color: var(--muted); }
+  .session .meta { color: var(--muted); font-size: 11.5px; margin-top: 8px; display: flex; gap: 10px; flex-wrap: wrap; }
   .kv { margin-top: 8px; display: grid; gap: 5px; }
   .kv .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
   .kv .v { font-size: 13px; overflow-wrap: anywhere; white-space: pre-wrap; }
   .kv .v.mono { font-family: var(--mono); font-size: 12px; }
-  .pending {
-    margin-top: 8px; padding: 8px 10px; border-radius: 9px;
-    background: var(--warn-soft); border: 1px solid var(--border); font-size: 12.5px;
+  .pending-banner { margin-top: 8px; padding: 8px 10px; border-radius: 9px; background: var(--warn-soft); border: 1px solid var(--border); font-size: 12.5px; }
+  .composer { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 10px; }
+  .composer .actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 6px; }
+  .composer .hint { color: var(--muted); font-size: 11.5px; }
+  .prompts { margin-top: 8px; display: grid; gap: 6px; }
+  .prompt-item { border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; font-size: 12.5px; min-width: 0; }
+  .prompt-item .pline { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .prompt-item .ptext { margin-top: 4px; color: var(--muted); overflow-wrap: anywhere; white-space: pre-wrap; }
+  .prompt-item .perror { color: var(--err); margin-top: 3px; font-size: 12px; overflow-wrap: anywhere; }
+  .pair-box { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .pair-code {
+    font-family: var(--mono); font-size: 20px; font-weight: 700; letter-spacing: 0.08em; padding: 6px 12px;
+    border-radius: 9px; background: var(--accent-soft); color: var(--accent);
   }
-  .meta { color: var(--muted); font-size: 11.5px; margin-top: 8px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .devices { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+  .device-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+  .device-row .dmeta { color: var(--muted); font-size: 11.5px; }
   .events { display: flex; flex-direction: column; gap: 8px; max-height: 640px; overflow-y: auto; padding-right: 2px; }
   .event { border: 1px solid var(--border); border-radius: 10px; padding: 9px 10px; background: var(--surface); min-width: 0; }
   .event .hline { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .event .time { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-left: auto; white-space: nowrap; }
-  .event .kind {
-    font-family: var(--mono); font-size: 10.5px; font-weight: 650; padding: 1px 6px; border-radius: 5px;
-    background: var(--accent-soft); color: var(--accent); white-space: nowrap;
-  }
+  .event .kind { font-family: var(--mono); font-size: 10.5px; font-weight: 650; padding: 1px 6px; border-radius: 5px; background: var(--accent-soft); color: var(--accent); white-space: nowrap; }
   .event .sess { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
   .event .summary { font-size: 13px; margin-top: 4px; overflow-wrap: anywhere; white-space: pre-wrap; }
   .event details { margin-top: 5px; }
   .event details summary { cursor: pointer; font-size: 11.5px; color: var(--muted); user-select: none; }
-  .event pre {
-    margin: 6px 0 0; padding: 8px; border-radius: 7px; background: var(--surface-2);
-    font-family: var(--mono); font-size: 11px; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
-    max-height: 220px; overflow-y: auto;
-  }
+  .event pre { margin: 6px 0 0; padding: 8px; border-radius: 7px; background: var(--surface-2); font-family: var(--mono); font-size: 11px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow-y: auto; }
+  .pair-view { max-width: 460px; margin: 8vh auto 0; }
+  .pair-card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 20px; }
+  .pair-card h2 { margin: 0 0 4px; font-size: 18px; }
+  .pair-card p { margin: 0 0 14px; color: var(--muted); font-size: 13px; }
+  .pair-card label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  .pair-card input { width: 100%; padding: 10px 11px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font: inherit; }
+  .pair-card input.code { font-family: var(--mono); font-size: 18px; letter-spacing: 0.12em; text-transform: uppercase; }
+  .pair-card .btn { width: 100%; margin-top: 14px; padding: 10px 12px; }
+  .pair-error { color: var(--err); font-size: 12.5px; margin-top: 8px; min-height: 18px; }
   footer { margin-top: 20px; color: var(--muted); font-size: 11.5px; text-align: center; }
 </style>
 </head>
 <body>
-<div class="wrap">
+<div id="pair-view" class="wrap pair-view" hidden>
+  <div class="pair-card">
+    <h2>Pair this device</h2>
+    <p>Enter the pairing code shown on the workstation's local dashboard (<code>http://127.0.0.1:8787</code>). Codes expire and can be used once.</p>
+    <label for="pair-code">Pairing code</label>
+    <input id="pair-code" class="code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX" maxlength="12">
+    <label for="pair-name">Device name</label>
+    <input id="pair-name" autocomplete="off" maxlength="64" placeholder="Android phone">
+    <button id="pair-submit" class="btn primary" type="button">Pair device</button>
+    <div id="pair-error" class="pair-error" role="alert"></div>
+  </div>
+</div>
+
+<div id="app-view" class="wrap" hidden>
   <header class="top">
     <div class="brand">
       <h1><span class="dot-logo"></span>Claude Remote Control</h1>
-      <p>Step 1 demo · live view of Claude Code hook events</p>
+      <p>Step 3 demo · remote permissions and prompt submission</p>
     </div>
-    <span id="conn" class="pill connecting"><span class="ind"></span><span id="conn-text">Connecting…</span></span>
+    <div class="header-right">
+      <span id="device-chip" class="pill neutral" hidden></span>
+      <button id="unpair-btn" class="btn small ghost" type="button" hidden>Unpair</button>
+      <span id="conn" class="pill connecting"><span class="ind"></span><span id="conn-text">Connecting…</span></span>
+    </div>
   </header>
 
   <p class="demo-note">
-    Read-only demo. Events come from real Claude Code hooks through <code>crc-hook</code> → <code>crc-backend</code> → SSE.
-    No authentication yet: this instance listens only on loopback and the Tailscale interface.
+    Step 3 slice: permission approvals and prompt submission from paired devices. Hook ingestion stays loopback-only.
+    State is in memory for this demo; never expose the remote port beyond loopback/Tailscale.
   </p>
 
   <div class="stats">
     <div class="stat"><div class="label">Sessions</div><div class="value" id="stat-sessions">0</div></div>
     <div class="stat"><div class="label">Running</div><div class="value" id="stat-running">0</div></div>
     <div class="stat"><div class="label">Waiting</div><div class="value" id="stat-waiting">0</div></div>
-    <div class="stat"><div class="label">Events</div><div class="value" id="stat-events">0</div></div>
+    <div class="stat"><div class="label">Pending</div><div class="value" id="stat-pending">0</div></div>
   </div>
 
-  <div class="grid">
+  <section id="interactions-panel" class="panel" hidden>
+    <div class="panel-head"><h2>Pending permissions</h2><span id="interactions-count"></span></div>
+    <div id="interactions"></div>
+  </section>
+
+  <section id="pair-panel" class="panel" hidden>
+    <div class="panel-head"><h2>Pair a phone</h2><span>Local workstation only</span></div>
+    <div class="pair-box">
+      <button id="create-code-btn" class="btn" type="button">Create pairing code</button>
+      <span id="pair-code-display" class="pair-code" hidden></span>
+      <span id="pair-code-expiry" class="hint"></span>
+    </div>
+    <div id="devices" class="devices"></div>
+  </section>
+
+  <div class="grid" style="margin-top:16px">
     <section class="panel">
       <div class="panel-head"><h2>Sessions</h2><span id="sessions-count"></span></div>
       <div id="sessions"></div>
@@ -188,53 +250,299 @@
 <script>
 (function () {
   "use strict";
-  const state = { sessions: [], events: [], cursor: 0, seen: new Set(), refreshTimer: null };
+  const state = {
+    auth: null,
+    sessions: [],
+    events: [],
+    cursor: 0,
+    seen: new Set(),
+    interactions: [],
+    prompts: {},
+    drafts: {},
+    devices: [],
+    pairChallenge: null,
+    busy: new Set(),
+    errors: {},
+    es: null,
+    refreshTimer: null,
+    promptTimers: {},
+    expiryRefreshPending: false
+  };
   const $ = (id) => document.getElementById(id);
-
-  function esc(value) {
-    return String(value == null ? "" : value)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
+  const esc = (value) => String(value == null ? "" : value)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  const cssEscape = (value) => (window.CSS && CSS.escape) ? CSS.escape(value) : String(value).replace(/[^a-zA-Z0-9_-]/g, "\\$&");
 
   function fmtTime(ms) {
-    const d = new Date(ms);
-    const now = Date.now();
-    const diff = Math.max(0, now - ms);
+    const diff = Math.max(0, Date.now() - ms);
     if (diff < 60000) return Math.floor(diff / 1000) + "s ago";
     if (diff < 3600000) return Math.floor(diff / 60000) + "m ago";
-    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+  function absTime(ms) { return new Date(ms).toLocaleString(); }
+  function fmtRemaining(ms) {
+    const diff = ms - Date.now();
+    if (diff <= 0) return "expired";
+    const s = Math.ceil(diff / 1000);
+    return s + "s left";
+  }
+  function stateLabel(s) { return String(s || "unknown").replace(/_/g, " "); }
+  function stateClass(s) { return String(s || "unknown").toLowerCase(); }
+
+  async function api(path, options) {
+    const opts = Object.assign({ credentials: "same-origin", cache: "no-store" }, options || {});
+    const res = await fetch(path, opts);
+    if (res.status === 401) {
+      showPairing();
+      throw new Error("unauthorized");
+    }
+    return res;
   }
 
-  function absTime(ms) {
-    return new Date(ms).toLocaleString();
+  function showPairing() {
+    if (state.es) { try { state.es.close(); } catch (_) {} state.es = null; }
+    state.auth = null;
+    $("app-view").hidden = true;
+    $("pair-view").hidden = false;
+    $("pair-error").textContent = "";
+    $("pair-code").focus();
   }
 
-  function stateLabel(s) {
-    return String(s || "unknown").replace(/_/g, " ");
+  function showApp() {
+    $("pair-view").hidden = true;
+    $("app-view").hidden = false;
+    if (state.auth) {
+      const chip = $("device-chip");
+      chip.hidden = false;
+      chip.textContent = state.auth.local ? "Local workstation" : state.auth.device_name;
+      $("unpair-btn").hidden = !!state.auth.local;
+      $("pair-panel").hidden = !state.auth.local;
+    }
   }
 
-  function stateClass(s) {
-    return String(s || "unknown").toLowerCase();
+  // ----- Pairing screen -----
+  async function submitPairing() {
+    const code = $("pair-code").value.trim();
+    const name = $("pair-name").value.trim() || "Android phone";
+    const errEl = $("pair-error");
+    if (!code) { errEl.textContent = "Enter the pairing code."; return; }
+    $("pair-submit").disabled = true;
+    errEl.textContent = "";
+    try {
+      const res = await fetch("/api/v1/pair/complete", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: code, device_name: name })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        errEl.textContent = data.message || "Pairing failed (" + res.status + ").";
+        return;
+      }
+      const statusRes = await fetch("/api/v1/auth/status", { credentials: "same-origin", cache: "no-store" });
+      if (!statusRes.ok) { errEl.textContent = "Paired, but authentication failed. Reload and try again."; return; }
+      state.auth = await statusRes.json();
+      showApp();
+      await refreshAll();
+      connectEvents();
+    } catch (_) {
+      errEl.textContent = "Network error while pairing.";
+    } finally {
+      $("pair-submit").disabled = false;
+    }
+  }
+
+  // ----- Data fetching -----
+  async function refreshSessions() {
+    try {
+      const res = await api("/api/v1/sessions");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.sessions)) {
+        state.sessions = data.sessions;
+        renderSessions();
+        const missing = state.sessions.filter(s => !state.prompts[s.id]);
+        missing.forEach(s => refreshPrompts(s.id));
+      }
+    } catch (_) {}
+  }
+
+  async function refreshInteractions() {
+    try {
+      const res = await api("/api/v1/interactions?status=pending");
+      if (!res.ok) return;
+      const data = await res.json();
+      state.interactions = Array.isArray(data.interactions) ? data.interactions : [];
+      renderInteractions();
+      renderSessions();
+      updateStats();
+    } catch (_) {}
+  }
+
+  async function refreshPrompts(sessionId) {
+    try {
+      const res = await api("/api/v1/sessions/" + encodeURIComponent(sessionId) + "/prompts");
+      if (!res.ok) return;
+      const data = await res.json();
+      state.prompts[sessionId] = Array.isArray(data.prompts) ? data.prompts : [];
+      renderSessions();
+    } catch (_) {}
+  }
+
+  async function refreshDevices() {
+    if (!state.auth || !state.auth.local) return;
+    try {
+      const res = await api("/api/v1/devices");
+      if (!res.ok) return;
+      const data = await res.json();
+      state.devices = Array.isArray(data.devices) ? data.devices : [];
+      renderDevices();
+    } catch (_) {}
+  }
+
+  async function refreshAll() {
+    await refreshSessions();
+    await Promise.all([refreshInteractions(), refreshDevices()]);
+  }
+
+  function scheduleRefresh(sessionId) {
+    if (sessionId) {
+      clearTimeout(state.promptTimers[sessionId]);
+      state.promptTimers[sessionId] = setTimeout(() => {
+        delete state.promptTimers[sessionId];
+        refreshPrompts(sessionId);
+      }, 150);
+    }
+    if (!state.refreshTimer) {
+      state.refreshTimer = setTimeout(() => {
+        state.refreshTimer = null;
+        refreshSessions();
+        refreshInteractions();
+      }, 120);
+    }
+  }
+
+  // ----- Rendering -----
+  function updateStats() {
+    $("stat-sessions").textContent = String(state.sessions.length);
+    $("stat-running").textContent = String(state.sessions.filter(s => s.state === "RUNNING").length);
+    $("stat-waiting").textContent = String(state.sessions.filter(s => String(s.state || "").startsWith("WAITING_")).length);
+    $("stat-pending").textContent = String(state.interactions.length);
+  }
+
+  function renderInteractions() {
+    const pending = state.interactions.filter(i => i.status === "PENDING");
+    $("interactions-panel").hidden = pending.length === 0;
+    $("interactions-count").textContent = pending.length + " awaiting response";
+    const el = $("interactions");
+    if (!pending.length) { el.innerHTML = ""; return; }
+    el.innerHTML = pending.map((i) => {
+      const busy = state.busy.has("respond:" + i.id);
+      const err = state.errors["respond:" + i.id];
+      let operation = "";
+      if (i.tool_input && typeof i.tool_input === "object") {
+        if (typeof i.tool_input.command === "string") {
+          operation = i.tool_input.command;
+        } else {
+          operation = JSON.stringify(i.tool_input, null, 2);
+        }
+      } else if (i.tool_input != null) {
+        operation = String(i.tool_input);
+      }
+      const extra = i.permission_suggestions && Array.isArray(i.permission_suggestions) && i.permission_suggestions.length
+        ? '<details><summary class="hint">permission suggestions (' + i.permission_suggestions.length + ')</summary><pre>' + esc(JSON.stringify(i.permission_suggestions, null, 2)) + '</pre></details>'
+        : "";
+      return `<article class="interaction" data-interaction="${esc(i.id)}">
+        <div class="ihead">
+          <span class="tool">${esc(i.tool_name)}</span>
+          <span class="where">${esc(i.project)} · ${esc(i.session_title)}</span>
+          <span class="badge pending">PENDING</span>
+        </div>
+        <div class="summary">${esc(i.summary)}</div>
+        <pre>${esc(operation)}</pre>
+        ${extra}
+        <div class="meta">
+          <span>session ${esc(String(i.session_id).slice(0, 8))}</span>
+          <span>request ${esc(String(i.id).slice(0, 8))}</span>
+          <span data-expiry="${esc(i.expires_at)}">${esc(fmtRemaining(i.expires_at))}</span>
+        </div>
+        <textarea data-message-for="${esc(i.id)}" placeholder="Optional explanation when rejecting (not sent on approve)"></textarea>
+        <div class="actions">
+          <button class="btn primary" type="button" data-action="approve" data-id="${esc(i.id)}" ${busy ? "disabled" : ""}>Approve once</button>
+          <button class="btn danger" type="button" data-action="reject" data-id="${esc(i.id)}" ${busy ? "disabled" : ""}>Reject</button>
+          <span class="hint">Approval applies only to this request.</span>
+        </div>
+        ${err ? `<div class="inline-error">${esc(err)}</div>` : ""}
+      </article>`;
+    }).join("");
+  }
+
+  function renderDevices() {
+    if (!state.auth || !state.auth.local) { $("devices").innerHTML = ""; return; }
+    if (!state.devices.length) {
+      $("devices").innerHTML = '<div class="hint">No paired devices.</div>';
+      return;
+    }
+    $("devices").innerHTML = state.devices.map(d => `<div class="device-row">
+      <div><strong>${esc(d.name)}</strong> <span class="dmeta">paired ${esc(fmtTime(d.created_at))} · last seen ${esc(fmtTime(d.last_seen_at))}</span></div>
+      <button class="btn small danger" type="button" data-revoke-device="${esc(d.id)}" data-device-name="${esc(d.name)}">Revoke</button>
+    </div>`).join("");
+  }
+
+  function renderPairPanel() {
+    const wrap = $("pair-panel");
+    if (!state.auth || !state.auth.local) { wrap.hidden = true; return; }
+    wrap.hidden = false;
+    const codeEl = $("pair-code-display");
+    if (state.pairChallenge) {
+      codeEl.hidden = false;
+      codeEl.textContent = state.pairChallenge.code;
+      $("pair-code-expiry").textContent = fmtRemaining(state.pairChallenge.expires_at);
+    } else {
+      codeEl.hidden = true;
+      $("pair-code-expiry").textContent = "";
+    }
   }
 
   function renderSessions() {
-    const el = $("sessions");
-    document.getElementById("stat-sessions").textContent = String(state.sessions.length);
-    document.getElementById("stat-running").textContent = String(state.sessions.filter(s => s.state === "RUNNING").length);
-    document.getElementById("stat-waiting").textContent = String(state.sessions.filter(s => String(s.state).startsWith("WAITING_")).length);
+    updateStats();
     $("sessions-count").textContent = state.sessions.length + " tracked";
+    const el = $("sessions");
+    const active = document.activeElement;
+    const focusSid = active && active.dataset ? active.dataset.draftFor : null;
+    let selStart = null, selEnd = null;
+    if (focusSid && typeof active.selectionStart === "number") {
+      selStart = active.selectionStart; selEnd = active.selectionEnd;
+    }
     if (!state.sessions.length) {
-      el.innerHTML = '<div class="empty">No sessions yet. Start a Claude Code session with the demo hooks active.</div>';
+      el.innerHTML = '<div class="empty">No sessions yet. Start a Claude Code session with hooks active.</div>';
       return;
     }
     el.innerHTML = state.sessions.map((s) => {
-      const pending = s.pending_interaction
-        ? `<div class="pending"><strong>Pending ${esc(s.pending_interaction.kind)}</strong> · ${esc(s.pending_interaction.tool_name)}<br>${esc(s.pending_interaction.summary)}</div>`
+      let draft = state.drafts[s.id];
+      if (draft == null) {
+        try { draft = localStorage.getItem("crc_draft_" + s.id) || ""; } catch (_) { draft = ""; }
+        state.drafts[s.id] = draft;
+      }
+      const pending = state.interactions.find(i => i.session_id === s.id && i.status === "PENDING");
+      const pendingHtml = pending
+        ? `<div class="pending-banner"><strong>Pending permission</strong> · ${esc(pending.tool_name)}<br>${esc(pending.summary)}<br><span class="hint">Respond in “Pending permissions” above.</span></div>`
         : "";
       const tool = s.current_tool ? `<div class="kv"><div class="k">Current tool</div><div class="v mono">${esc(s.current_tool)}</div></div>` : "";
-      const prompt = s.last_prompt ? `<div class="kv"><div class="k">Last prompt</div><div class="v">${esc(s.last_prompt.length > 220 ? s.last_prompt.slice(0, 220) + "…" : s.last_prompt)}</div></div>` : "";
-      const reply = s.last_assistant ? `<div class="kv"><div class="k">Last response</div><div class="v">${esc(s.last_assistant.length > 280 ? s.last_assistant.slice(0, 280) + "…" : s.last_assistant)}</div></div>` : "";
+      const prompt = s.last_prompt ? `<div class="kv"><div class="k">Last prompt</div><div class="v">${esc(s.last_prompt.length > 240 ? s.last_prompt.slice(0, 240) + "…" : s.last_prompt)}</div></div>` : "";
+      const reply = s.last_assistant ? `<div class="kv"><div class="k">Last response</div><div class="v">${esc(s.last_assistant.length > 300 ? s.last_assistant.slice(0, 300) + "…" : s.last_assistant)}</div></div>` : "";
+      const promptList = (state.prompts[s.id] || []).slice(0, 3).map(p => `<div class="prompt-item">
+          <div class="pline"><span class="badge ${stateClass(p.status)}">${esc(stateLabel(p.status))}</span>
+          <span class="hint">${esc(fmtTime(p.updated_at))}</span></div>
+          <div class="ptext">${esc(p.prompt.length > 160 ? p.prompt.slice(0, 160) + "…" : p.prompt)}</div>
+          ${p.error ? `<div class="perror">${esc(p.error)}</div>` : ""}
+          ${!p.error && p.detail ? `<div class="hint">${esc(p.detail)}</div>` : ""}
+        </div>`).join("");
+      const promptsHtml = promptList ? `<div class="prompts">${promptList}</div>` : "";
+      const busy = state.busy.has("send:" + s.id);
+      const err = state.errors["send:" + s.id];
       return `<article class="session">
         <div class="row">
           <div class="project">${esc(s.project || "unknown-project")}</div>
@@ -242,15 +550,30 @@
         </div>
         <div class="title">${esc(s.title || "")}</div>
         <div class="cwd">${esc(s.cwd || "")}</div>
-        ${pending}${tool}${prompt}${reply}
+        ${pendingHtml}${tool}${prompt}${reply}
         <div class="meta"><span>session ${esc(String(s.id).slice(0, 8))}</span><span title="${esc(absTime(s.last_activity))}">active ${esc(fmtTime(s.last_activity))}</span></div>
+        <div class="composer">
+          <textarea data-draft-for="${esc(s.id)}" rows="2" placeholder="Send a prompt to this session…">${esc(draft)}</textarea>
+          <div class="actions">
+            <span class="hint">Delivered to the existing session; confirmation arrives via hook.</span>
+            <button class="btn primary" type="button" data-send-for="${esc(s.id)}" ${busy || !draft.trim() ? "disabled" : ""}>${busy ? "Sending…" : "Send"}</button>
+          </div>
+          ${err ? `<div class="inline-error">${esc(err)}</div>` : ""}
+          ${promptsHtml}
+        </div>
       </article>`;
     }).join("");
+    if (focusSid) {
+      const target = document.querySelector(`textarea[data-draft-for="${cssEscape(focusSid)}"]`);
+      if (target) {
+        target.focus();
+        if (selStart != null) { try { target.setSelectionRange(selStart, selEnd); } catch (_) {} }
+      }
+    }
   }
 
   function renderEvents() {
     const el = $("events");
-    $("stat-events").textContent = String(state.events.length);
     $("events-count").textContent = state.events.length ? "newest first" : "";
     if (!state.events.length) {
       el.innerHTML = '<div class="empty">Events will stream here as Claude works.</div>';
@@ -274,49 +597,160 @@
     }).join("");
   }
 
-  function render() { renderSessions(); renderEvents(); }
-
   function addEvent(ev) {
-    if (!ev || typeof ev.seq !== "number") return;
-    if (state.seen.has(ev.seq)) return;
+    if (!ev || typeof ev.seq !== "number" || state.seen.has(ev.seq)) return;
     state.seen.add(ev.seq);
     state.events.unshift(ev);
     state.events.sort((a, b) => b.seq - a.seq);
     if (state.events.length > 500) state.events.length = 500;
     if (ev.seq > state.cursor) state.cursor = ev.seq;
     renderEvents();
-    // Session cards need the updated session snapshot; debounce the refetch.
-    if (!state.refreshTimer) {
-      state.refreshTimer = setTimeout(() => {
-        state.refreshTimer = null;
-        refreshSessions();
-      }, 120);
+  }
+
+  // ----- Actions -----
+  async function sendPrompt(sessionId) {
+    if (state.busy.has("send:" + sessionId)) return;
+    const ta = document.querySelector(`textarea[data-draft-for="${cssEscape(sessionId)}"]`);
+    const prompt = ta ? ta.value : "";
+    if (!prompt.trim()) return;
+    const requestId = (window.crypto && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : "c-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+    state.busy.add("send:" + sessionId);
+    state.errors["send:" + sessionId] = null;
+    renderSessions();
+    try {
+      const res = await api("/api/v1/sessions/" + encodeURIComponent(sessionId) + "/prompts", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: prompt, client_request_id: requestId })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        state.errors["send:" + sessionId] = data.message || ("Send failed (" + res.status + ")");
+      } else {
+        delete state.drafts[sessionId];
+        try { localStorage.removeItem("crc_draft_" + sessionId); } catch (_) {}
+        refreshPrompts(sessionId);
+      }
+    } catch (_) {
+      state.errors["send:" + sessionId] = "Network error; prompt was not confirmed as sent.";
+    } finally {
+      state.busy.delete("send:" + sessionId);
+      renderSessions();
     }
   }
 
-  async function refreshSessions() {
+  async function respondInteraction(id, action) {
+    const key = "respond:" + id;
+    if (state.busy.has(key)) return;
+    const inter = state.interactions.find(i => i.id === id);
+    if (!inter) return;
+    let payload = { action: action, session_id: inter.session_id };
+    if (action === "reject") {
+      const ta = document.querySelector(`textarea[data-message-for="${cssEscape(id)}"]`);
+      payload.message = ta ? ta.value : "";
+    }
+    state.busy.add(key);
+    state.errors[key] = null;
+    renderInteractions();
     try {
-      const res = await fetch("/api/v1/sessions", { cache: "no-store" });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (Array.isArray(data.sessions)) {
-        state.sessions = data.sessions;
-        renderSessions();
+      const res = await api("/api/v1/interactions/" + encodeURIComponent(id) + "/respond", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        state.errors[key] = data.message || ("Request failed (" + res.status + ")");
       }
-    } catch (_) { /* SSE reconnect handles transient loss */ }
+      await Promise.all([refreshInteractions(), refreshSessions()]);
+    } catch (_) {
+      state.errors[key] = "Network error; decision was not sent.";
+    } finally {
+      state.busy.delete(key);
+      renderInteractions();
+    }
   }
 
+  async function createPairingCode() {
+    $("create-code-btn").disabled = true;
+    try {
+      const res = await api("/api/v1/pairing/challenges", { method: "POST" });
+      if (res.ok) {
+        state.pairChallenge = await res.json();
+        renderPairPanel();
+      }
+    } catch (_) {} finally { $("create-code-btn").disabled = false; }
+  }
+
+  async function revokeDevice(id, name) {
+    if (!window.confirm("Revoke device \"" + name + "\"? It will need to pair again.")) return;
+    try {
+      const res = await api("/api/v1/devices/" + encodeURIComponent(id), { method: "DELETE" });
+      if (res.ok) {
+        if (state.auth && state.auth.device_id === id) { window.location.reload(); return; }
+        await refreshDevices();
+      }
+    } catch (_) {}
+  }
+
+  async function unpairSelf() {
+    if (!state.auth || state.auth.local) return;
+    await revokeDevice(state.auth.device_id, state.auth.device_name);
+  }
+
+  // ----- Event delegation -----
+  document.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const sendBtn = target.closest("button[data-send-for]");
+    if (sendBtn) { sendPrompt(sendBtn.dataset.sendFor); return; }
+    const respondBtn = target.closest("button[data-action][data-id]");
+    if (respondBtn) { respondInteraction(respondBtn.dataset.id, respondBtn.dataset.action); return; }
+    const revokeBtn = target.closest("button[data-revoke-device]");
+    if (revokeBtn) { revokeDevice(revokeBtn.dataset.revokeDevice, revokeBtn.dataset.deviceName); return; }
+    if (target.id === "create-code-btn") { createPairingCode(); return; }
+    if (target.id === "unpair-btn") { unpairSelf(); return; }
+    if (target.id === "pair-submit") { submitPairing(); return; }
+  });
+
+  document.addEventListener("input", (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLTextAreaElement) || !target.dataset.draftFor) return;
+    const sid = target.dataset.draftFor;
+    state.drafts[sid] = target.value;
+    try { localStorage.setItem("crc_draft_" + sid, target.value); } catch (_) {}
+    const btn = document.querySelector(`button[data-send-for="${cssEscape(sid)}"]`);
+    if (btn) btn.disabled = state.busy.has("send:" + sid) || !target.value.trim();
+  });
+
+  $("pair-code").addEventListener("keydown", (e) => { if (e.key === "Enter") submitPairing(); });
+  $("pair-name").addEventListener("keydown", (e) => { if (e.key === "Enter") submitPairing(); });
+
+  // ----- SSE -----
   function setConn(kind, text) {
-    const el = $("conn");
-    el.className = "pill " + kind;
+    $("conn").className = "pill " + kind;
     $("conn-text").textContent = text;
   }
 
-  function connect() {
+  async function checkAuthStillValid() {
+    try {
+      const res = await fetch("/api/v1/auth/status", { credentials: "same-origin", cache: "no-store" });
+      if (res.status === 401) { showPairing(); }
+    } catch (_) {}
+  }
+
+  function connectEvents() {
+    if (state.es) { try { state.es.close(); } catch (_) {} }
     setConn("connecting", "Connecting…");
     const es = new EventSource("/api/v1/events?since=" + state.cursor);
+    state.es = es;
     es.onopen = () => setConn("live", "Live");
-    es.onerror = () => setConn("connecting", "Reconnecting…");
+    es.onerror = () => {
+      setConn("connecting", "Reconnecting…");
+      setTimeout(checkAuthStillValid, 1200);
+    };
     es.addEventListener("snapshot", (msg) => {
       try {
         const snap = JSON.parse(msg.data);
@@ -331,23 +765,71 @@
         }
         if (typeof snap.cursor === "number" && snap.cursor > state.cursor) state.cursor = snap.cursor;
         state.events.sort((a, b) => b.seq - a.seq);
-        render();
+        if (Array.isArray(snap.interactions)) {
+          state.interactions = snap.interactions;
+          renderInteractions();
+        }
+        renderSessions();
+        renderEvents();
+        refreshInteractions();
+        state.sessions.forEach(s => refreshPrompts(s.id));
       } catch (_) {}
     });
     es.addEventListener("event", (msg) => {
-      try { addEvent(JSON.parse(msg.data)); } catch (_) {}
+      try {
+        const ev = JSON.parse(msg.data);
+        addEvent(ev);
+        if (ev.kind.startsWith("Prompt") || ev.kind === "PromptSubmitted" || ev.kind === "AssistantTurnCompleted") {
+          scheduleRefresh(ev.session_id);
+        }
+        if (ev.kind.startsWith("Permission") || ev.kind.startsWith("Interaction") || ev.kind.startsWith("Prompt")) {
+          scheduleRefresh();
+        }
+      } catch (_) {}
     });
     es.addEventListener("resync", () => {
       es.close();
       state.cursor = 0; state.seen = new Set();
-      connect();
+      connectEvents();
     });
   }
 
-  render();
-  refreshSessions();
-  connect();
-  setInterval(() => { if (state.sessions.length) renderSessions(); }, 15000);
+  // ----- Timers -----
+  setInterval(() => {
+    const now = Date.now();
+    document.querySelectorAll("[data-expiry]").forEach((el) => {
+      const expires = Number(el.dataset.expiry);
+      el.textContent = fmtRemaining(expires);
+    });
+    if (state.pairChallenge) {
+      $("pair-code-expiry").textContent = fmtRemaining(state.pairChallenge.expires_at);
+      if (state.pairChallenge.expires_at <= now + 500) {
+        state.pairChallenge = null;
+        $("pair-code-display").hidden = true;
+      }
+    }
+    const anyExpiring = state.interactions.some(i => i.expires_at <= now + 1000);
+    if (anyExpiring && !state.expiryRefreshPending) {
+      state.expiryRefreshPending = true;
+      setTimeout(() => { state.expiryRefreshPending = false; refreshInteractions(); }, 900);
+    }
+  }, 1000);
+
+  async function init() {
+    try {
+      const res = await fetch("/api/v1/auth/status", { credentials: "same-origin", cache: "no-store" });
+      if (!res.ok) { showPairing(); return; }
+      state.auth = await res.json();
+      showApp();
+      await refreshAll();
+      renderPairPanel();
+      connectEvents();
+    } catch (_) {
+      showPairing();
+    }
+  }
+
+  init();
 })();
 </script>
 </body>

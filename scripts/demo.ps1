@@ -1,46 +1,59 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Step 1 demo: stream real Claude Code hook events into the live web dashboard.
+    Step 3 demo: remote permission approval and pairing with Claude Remote Control.
 
 .DESCRIPTION
-    Builds the Rust binaries if needed, starts crc-backend on loopback (and on
-    the Tailscale interface unless -LoopbackOnly), creates a synthetic project
-    in %TEMP%\crc-demo\project with project-scoped hooks pointing at crc-hook,
-    runs two small Claude Code print-mode sessions against it, and leaves the
-    backend running so the dashboard can be opened on the PC and on the phone.
+    Builds the Rust workspace if needed, starts crc-backend with a local
+    listener (loopback) and an authenticated remote listener (Tailscale unless
+    -LoopbackOnly), creates a synthetic project in %TEMP%\crc-demo, writes
+    project-scoped hooks pointing at crc-hook, and prints a single-use pairing
+    code for the phone dashboard.
 
-    Nothing in the repository or in your global Claude configuration is edited.
-    The demo reads environment variables (e.g. gateway URL/token) from your
-    existing ~/.claude/settings.json into the child process only, without
-    printing them.
+    Then it runs a harmless Claude Code print-mode session that asks permission
+    to write permission-demo.txt. The PermissionRequest hook blocks on the
+    backend; approve or reject it from the dashboard (PC or paired phone), or
+    use -AutoDecision approve|reject to resolve it automatically through the
+    remote API for smoke testing.
+
+    Nothing in this repository or your global Claude configuration is edited.
+    Environment variables (gateway URL/model/token) are read from your existing
+    ~/.claude/settings.json into the child process only, without printing them.
 
 .PARAMETER Port
-    TCP port for the backend (default 8787).
+    TCP port for both listeners (default 8787).
 
 .PARAMETER LoopbackOnly
-    Do not bind the read-only dashboard to the Tailscale address.
+    Do not bind the remote authenticated listener to the Tailscale address.
 
 .PARAMETER SkipClaude
-    Start the backend and write the demo project config, but skip running the
-    Claude Code sessions.
+    Start the backend, prepare the synthetic project, print the pairing code,
+    and skip the Claude permission session.
+
+.PARAMETER AutoDecision
+    interactive (default) waits for a dashboard/phone decision; approve or
+    reject resolves the pending interaction automatically through the remote
+    (authenticated) API using a temporary paired demo device.
 #>
 [CmdletBinding()]
 param(
     [int]$Port = 8787,
     [switch]$LoopbackOnly,
-    [switch]$SkipClaude
+    [switch]$SkipClaude,
+    [ValidateSet('interactive', 'approve', 'reject')]
+    [string]$AutoDecision = 'interactive'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $demoDir = Join-Path $env:TEMP 'crc-demo'
-$projectDir = Join-Path $demoDir 'project'
+$projectDir = Join-Path $demoDir 'crc-permission-demo'
 New-Item -ItemType Directory -Force -Path $demoDir | Out-Null
 
 $backendExe = Join-Path $root 'target\debug\crc-backend.exe'
 $hookExe = Join-Path $root 'target\debug\crc-hook.exe'
-if (-not (Test-Path $backendExe) -or -not (Test-Path $hookExe)) {
+$uiaExe = Join-Path $root 'target\debug\crc-uia.exe'
+if (-not (Test-Path $backendExe) -or -not (Test-Path $hookExe) -or -not (Test-Path $uiaExe)) {
     Write-Host 'Building workspace...'
     Push-Location $root
     try {
@@ -75,6 +88,9 @@ if (-not (Test-Health)) {
     $env:CRC_BIND_LOCAL = "127.0.0.1:$Port"
     if ($tsIp) { $env:CRC_BIND_REMOTE = "${tsIp}:$Port" }
     else { Remove-Item Env:CRC_BIND_REMOTE -ErrorAction SilentlyContinue }
+    $env:CRC_INTERACTION_TTL_MS = '180000'
+    $env:CRC_PAIRING_TTL_MS = '600000'
+    $env:CRC_UIA_COMMAND = $uiaExe
 
     # No stdio redirection: keeps the backend detached from the caller's pipes.
     $proc = Start-Process -FilePath $backendExe -WorkingDirectory $root -WindowStyle Hidden -PassThru
@@ -85,18 +101,19 @@ if (-not (Test-Health)) {
         if (Test-Health) { $ok = $true; break }
         Start-Sleep -Milliseconds 150
     }
-    if (-not $ok) {
-        throw "crc-backend did not become healthy on 127.0.0.1:$Port (port in use?)"
-    }
+    if (-not $ok) { throw "crc-backend did not become healthy on 127.0.0.1:$Port (port in use?)" }
 }
 elseif (Test-Path $pidFile) {
     Write-Host "Backend already running on port $Port (pid $(Get-Content $pidFile))."
 }
 
+$localBase = "http://127.0.0.1:$Port"
+$remoteBase = if ($tsIp) { "http://${tsIp}:$Port" } else { $localBase }
+
 # --- Synthetic demo project with project-scoped hooks (no global edits) ---
 if (Test-Path $projectDir) { Remove-Item -Recurse -Force $projectDir }
 New-Item -ItemType Directory -Force -Path (Join-Path $projectDir '.claude') | Out-Null
-Set-Content -Path (Join-Path $projectDir 'README.md') -Value '# CRC demo project' -Encoding utf8
+Set-Content -Path (Join-Path $projectDir 'README.md') -Value '# CRC permission demo project' -Encoding utf8
 Push-Location $projectDir
 try {
     git init -q 2>$null
@@ -118,65 +135,126 @@ foreach ($ev in $hookEvents) {
 @{ hooks = $hooks } | ConvertTo-Json -Depth 12 |
     Set-Content -Path (Join-Path $projectDir '.claude\settings.json') -Encoding utf8
 
-# --- Run two concurrent Claude Code sessions through the existing environment ---
-$env:CRC_BACKEND_URL = "http://127.0.0.1:$Port"
+# --- Pairing code for the phone ---
+$challenge = Invoke-RestMethod -Method Post -Uri "$localBase/api/v1/pairing/challenges"
+$expiresInMinutes = [math]::Round(($challenge.ttl_ms / 1000) / 60, 1)
+
+Write-Host ''
+Write-Host "Pairing code: $($challenge.code)   (single-use, valid for $expiresInMinutes minutes)"
+Write-Host "Dashboard on this PC:           $localBase/"
+if ($tsIp) { Write-Host "Dashboard on phone (Tailscale): $remoteBase/  -> enter the pairing code" }
+else { Write-Host 'Tailscale address unavailable; remote listener not bound.' }
+Write-Host ''
+
+if ($SkipClaude) {
+    if (Test-Path $pidFile) {
+        Write-Host "Backend pid file: $pidFile"
+        Write-Host "Stop backend with: Stop-Process -Id (Get-Content `"$pidFile`")"
+    }
+    exit 0
+}
+
+# --- Run a harmless Claude session that needs permission ---
+$env:CRC_BACKEND_URL = $localBase
+$env:CRC_INTERACTION_TIMEOUT_MS = '175000'
 $claudeExe = $null
 try { $claudeExe = (Get-Command claude -ErrorAction Stop).Source } catch { $claudeExe = $null }
-
-if (-not $SkipClaude -and $claudeExe) {
-    # Inherit your existing gateway/model environment without printing or storing it.
-    $userSettings = Join-Path $HOME '.claude\settings.json'
-    if (Test-Path $userSettings) {
-        $cfg = Get-Content -Raw $userSettings | ConvertFrom-Json
-        if ($cfg.env) {
-            foreach ($prop in $cfg.env.PSObject.Properties) {
-                Set-Item -Path "Env:$($prop.Name)" -Value $prop.Value
-            }
+if (-not $claudeExe) {
+    Write-Host 'Claude CLI not found on PATH; skipping the permission session.'
+    exit 0
+}
+$userSettings = Join-Path $HOME '.claude\settings.json'
+if (Test-Path $userSettings) {
+    $cfg = Get-Content -Raw $userSettings | ConvertFrom-Json
+    if ($cfg.env) {
+        foreach ($prop in $cfg.env.PSObject.Properties) {
+            Set-Item -Path "Env:$($prop.Name)" -Value $prop.Value
         }
     }
+}
 
-    $prompt1 = 'Reply with exactly: hello from session one. Do not use any tools.'
-    $prompt2 = 'Use the Bash tool to run: echo demo-ok. Then reply: done.'
+$targetFile = Join-Path $projectDir 'permission-demo.txt'
+if (Test-Path $targetFile) { Remove-Item -Force $targetFile }
+$prompt = 'Use the Bash tool to create a file by running: echo demo > permission-demo.txt. Then reply exactly: permission-demo-done.'
+$outFile = Join-Path $demoDir 'permission-session.out.txt'
+$errFile = Join-Path $demoDir 'permission-session.err.txt'
+Write-Host 'Starting Claude Code session; it will block on a permission request...'
+$claude = Start-Process -FilePath $claudeExe -WorkingDirectory $projectDir `
+    -ArgumentList @('-p', "`"$prompt`"", '--permission-mode', 'default') `
+    -RedirectStandardOutput $outFile -RedirectStandardError $errFile -WindowStyle Hidden -PassThru
 
-    $out1 = Join-Path $demoDir 'session1.out.txt'; $err1 = Join-Path $demoDir 'session1.err.txt'
-    $out2 = Join-Path $demoDir 'session2.out.txt'; $err2 = Join-Path $demoDir 'session2.err.txt'
-
-    Write-Host 'Running two concurrent Claude Code sessions (print mode)...'
-    $p1 = Start-Process -FilePath $claudeExe -WorkingDirectory $projectDir `
-        -ArgumentList @('-p', "`"$prompt1`"") `
-        -RedirectStandardOutput $out1 -RedirectStandardError $err1 -WindowStyle Hidden -PassThru
-    $p2 = Start-Process -FilePath $claudeExe -WorkingDirectory $projectDir `
-        -ArgumentList @('-p', "`"$prompt2`"", '--allowedTools', '"Bash(echo *)"') `
-        -RedirectStandardOutput $out2 -RedirectStandardError $err2 -WindowStyle Hidden -PassThru
-
-    foreach ($p in @($p1, $p2)) {
-        if (-not $p.WaitForExit(120000)) {
-            Write-Host "Claude session pid $($p.Id) timed out; stopping it."
-            try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
-        }
+# Wait for the pending permission interaction to appear.
+$interaction = $null
+$deadline = (Get-Date).AddSeconds(45)
+while ((Get-Date) -lt $deadline) {
+    try {
+        $pending = Invoke-RestMethod -Uri "$localBase/api/v1/interactions?status=pending"
+        $interaction = @($pending.interactions | Where-Object { $_.kind -eq 'permission' -and $_.tool_name -eq 'Bash' }) | Select-Object -First 1
     }
-    Write-Host ("Session 1 output: {0}" -f ((Get-Content $out1 -ErrorAction SilentlyContinue) -join ' '))
-    Write-Host ("Session 2 output: {0}" -f ((Get-Content $out2 -ErrorAction SilentlyContinue) -join ' '))
-}
-elseif (-not $SkipClaude) {
-    Write-Host 'Claude CLI not found on PATH; skipping session run. Start a session in the demo project manually.'
+    catch { $interaction = $null }
+    if ($interaction) { break }
+    if ($claude.HasExited) { break }
+    Start-Sleep -Milliseconds 250
 }
 
-# --- Summary ---
-Write-Host ''
-Write-Host 'Tracked sessions:'
-try {
-    $sessions = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/sessions"
-    foreach ($s in $sessions.sessions) {
-        $shortId = if ($s.id.Length -ge 8) { $s.id.Substring(0, 8) } else { $s.id }
-        Write-Host ("  {0,-10} {1,-16} {2}  {3}" -f $s.state, $s.project, $shortId, $s.title)
+if (-not $interaction) {
+    Write-Host 'No pending permission interaction appeared. Claude session output:'
+    if (Test-Path $outFile) { Get-Content $outFile | ForEach-Object { Write-Host "  $_" } }
+    if (Test-Path $errFile) { Get-Content $errFile | ForEach-Object { Write-Host "  $_" } }
+    if (-not $claude.HasExited) { try { $claude.WaitForExit(5000) | Out-Null } catch {}; if (-not $claude.HasExited) { $claude.Kill() } }
+    exit 1
+}
+
+Write-Host "Pending permission: $($interaction.tool_name) - $($interaction.summary)"
+Write-Host "Interaction id: $($interaction.id)"
+
+if ($AutoDecision -eq 'interactive') {
+    Write-Host 'Approve or reject it in the dashboard (PC or paired phone). Waiting...'
+}
+else {
+    # Resolve through the authenticated remote API using a temporary paired device.
+    $deviceChallenge = Invoke-RestMethod -Method Post -Uri "$localBase/api/v1/pairing/challenges"
+    $paired = Invoke-RestMethod -Method Post -Uri "$remoteBase/api/v1/pair/complete" `
+        -ContentType 'application/json' -Body (@{ code = $deviceChallenge.code; device_name = 'demo-smoke-device' } | ConvertTo-Json)
+    $headers = @{ Authorization = "Bearer $($paired.token)" }
+    $body = @{ action = $AutoDecision; session_id = $interaction.session_id } | ConvertTo-Json
+    if ($AutoDecision -eq 'reject') {
+        $body = @{ action = 'reject'; session_id = $interaction.session_id; message = 'Rejected by demo smoke test' } | ConvertTo-Json
     }
+    $resolved = Invoke-RestMethod -Method Post -Uri "$remoteBase/api/v1/interactions/$($interaction.id)/respond" `
+        -Headers $headers -ContentType 'application/json' -Body $body
+    Write-Host "Auto decision via authenticated remote API: $($resolved.interaction.status)"
 }
-catch { Write-Host '  (could not fetch sessions)' }
+
+# Wait for Claude to finish and the interaction to resolve.
+$deadline = (Get-Date).AddSeconds(190)
+while ((Get-Date) -lt $deadline) {
+    if ($claude.HasExited) { break }
+    try {
+        $detail = Invoke-RestMethod -Uri "$localBase/api/v1/interactions/$($interaction.id)"
+        if ($detail.interaction.status -ne 'PENDING') { break }
+    }
+    catch { }
+    Start-Sleep -Milliseconds 300
+}
+try { $claude.WaitForExit(120000) | Out-Null } catch {}
+if (-not $claude.HasExited) {
+    Write-Host 'Timed out waiting for Claude session; stopping it.'
+    try { $claude.Kill() } catch {}
+}
 
 Write-Host ''
-Write-Host "Dashboard on this PC:        http://127.0.0.1:$Port/"
-if ($tsIp) { Write-Host "Dashboard on phone (Tailscale): http://${tsIp}:$Port/" }
-else { Write-Host 'Tailscale address unavailable; dashboard is loopback-only.' }
-Write-Host "Backend pid file:            $pidFile"
-Write-Host "Stop backend with:           Stop-Process -Id (Get-Content `"$pidFile`")"
+Write-Host ("Claude output: {0}" -f ((Get-Content $outFile -ErrorAction SilentlyContinue) -join ' '))
+if (Test-Path $errFile) {
+    $errText = (Get-Content $errFile -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch 'unrecognized_model' }) -join ' '
+    if ($errText.Trim()) { Write-Host "Claude stderr: $errText" }
+}
+Write-Host ("permission-demo.txt exists: {0}" -f (Test-Path $targetFile))
+
+Write-Host ''
+Write-Host "Dashboard on this PC:           $localBase/"
+if ($tsIp) { Write-Host "Dashboard on phone (Tailscale): $remoteBase/" }
+if (Test-Path $pidFile) {
+    Write-Host "Backend pid file: $pidFile"
+    Write-Host "Stop backend with: Stop-Process -Id (Get-Content `"$pidFile`")"
+}

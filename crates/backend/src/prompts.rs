@@ -1,0 +1,480 @@
+//! Remote prompt submission with idempotency, delivery states, and hook confirmation.
+
+use crate::model::*;
+use crate::state::{now_ms, preview, AppState};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+pub const MAX_PROMPT_CHARS: usize = 100_000;
+const MAX_CLIENT_REQUEST_ID_CHARS: usize = 128;
+const MAX_ERROR_CHARS: usize = 500;
+
+#[derive(Debug, Clone)]
+pub struct PromptSubmissionRequest {
+    pub session_id: String,
+    pub project: String,
+    pub session_title: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum PromptSubmitOutcome {
+    Submitted { detail: Option<String> },
+    Uncertain { detail: String },
+}
+
+/// Abstraction over the mechanism that actually delivers text into Claude Desktop.
+pub trait PromptSubmitter: Send + Sync {
+    fn submit<'a>(
+        &'a self,
+        request: PromptSubmissionRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<PromptSubmitOutcome, String>> + Send + 'a>>;
+}
+
+/// Default submitter when no UI automation adapter is configured.
+pub struct UnavailablePromptSubmitter;
+
+impl PromptSubmitter for UnavailablePromptSubmitter {
+    fn submit<'a>(
+        &'a self,
+        _request: PromptSubmissionRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<PromptSubmitOutcome, String>> + Send + 'a>> {
+        Box::pin(async {
+            Err("prompt automation adapter is not configured (set CRC_UIA_COMMAND)".to_string())
+        })
+    }
+}
+
+fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
+    (status, Json(json!({ "error": code, "message": message }))).into_response()
+}
+
+fn truncate_error(message: &str) -> String {
+    message.chars().take(MAX_ERROR_CHARS).collect()
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SubmitPromptBody {
+    pub prompt: String,
+    #[serde(default)]
+    pub client_request_id: Option<String>,
+}
+
+pub(crate) async fn submit_prompt(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+    Json(body): Json<SubmitPromptBody>,
+) -> Response {
+    let prompt_chars = body.prompt.chars().count();
+    if body.prompt.trim().is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_prompt",
+            "prompt must not be empty",
+        );
+    }
+    if prompt_chars > MAX_PROMPT_CHARS {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_prompt",
+            "prompt exceeds the maximum supported length",
+        );
+    }
+    let client_request_id = match body.client_request_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > MAX_CLIENT_REQUEST_ID_CHARS
+                || trimmed.chars().any(char::is_control)
+            {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_client_request_id",
+                    "client_request_id must be at most 128 printable characters",
+                );
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+
+    let session_snapshot = {
+        let inner = state.inner.read().await;
+        inner
+            .sessions
+            .get(&session_id)
+            .map(|s| (s.state, s.project.clone(), s.title.clone()))
+    };
+    let Some((session_state, _project, _title)) = session_snapshot else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            "session not found",
+        );
+    };
+    if matches!(
+        session_state,
+        SessionState::Closed | SessionState::Disconnected
+    ) {
+        return error_response(
+            StatusCode::CONFLICT,
+            "session_closed",
+            "session is closed and cannot accept prompts",
+        );
+    }
+
+    let now = now_ms();
+    let record = {
+        let mut prompts = state.prompts.write().await;
+        if let Some(request_id) = client_request_id.as_deref() {
+            if let Some(existing) = prompts.values().find(|p| {
+                p.session_id == session_id && p.client_request_id.as_deref() == Some(request_id)
+            }) {
+                return (
+                    StatusCode::OK,
+                    Json(json!({ "prompt": existing, "deduplicated": true })),
+                )
+                    .into_response();
+            }
+        }
+        let record = PromptRecord {
+            id: Uuid::new_v4().to_string(),
+            session_id: session_id.clone(),
+            client_request_id: client_request_id.clone(),
+            prompt: body.prompt.clone(),
+            status: PromptStatus::Queued,
+            created_at: now,
+            updated_at: now,
+            submitted_at: None,
+            confirmed_at: None,
+            claude_prompt_id: None,
+            error: None,
+            detail: None,
+        };
+        prompts.insert(record.id.clone(), record.clone());
+        record
+    };
+
+    let _ = state
+        .emit(
+            &session_id,
+            "PromptQueued",
+            format!("Queued prompt: {}", preview(&body.prompt, 120)),
+            Some(json!({
+                "prompt_id": record.id,
+                "client_request_id": client_request_id,
+                "status": "QUEUED",
+            })),
+        )
+        .await;
+
+    let prompt_id = record.id.clone();
+    let spawn_state = state.clone();
+    tokio::spawn(async move {
+        run_prompt_submission(spawn_state, prompt_id).await;
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "prompt": record, "deduplicated": false })),
+    )
+        .into_response()
+}
+
+async fn emit_prompt_event(
+    state: &Arc<AppState>,
+    record: &PromptRecord,
+    kind: &str,
+    summary: String,
+) {
+    let _ = state
+        .emit(
+            &record.session_id,
+            kind,
+            summary,
+            Some(json!({
+                "prompt_id": record.id,
+                "client_request_id": record.client_request_id,
+                "status": record.status,
+                "detail": record.detail,
+                "error": record.error,
+            })),
+        )
+        .await;
+}
+
+async fn run_prompt_submission(state: Arc<AppState>, prompt_id: String) {
+    // QUEUED -> SENDING
+    let sending = {
+        let mut prompts = state.prompts.write().await;
+        let Some(record) = prompts.get_mut(&prompt_id) else {
+            return;
+        };
+        if record.status != PromptStatus::Queued {
+            return;
+        }
+        record.status = PromptStatus::Sending;
+        record.updated_at = now_ms();
+        record.clone()
+    };
+    emit_prompt_event(
+        &state,
+        &sending,
+        "PromptSending",
+        format!("Sending prompt: {}", preview(&sending.prompt, 120)),
+    )
+    .await;
+
+    let target = {
+        let inner = state.inner.read().await;
+        inner
+            .sessions
+            .get(&sending.session_id)
+            .map(|s| (s.project.clone(), s.title.clone()))
+    };
+    let Some((project, session_title)) = target else {
+        fail_prompt(&state, &prompt_id, "session no longer exists").await;
+        return;
+    };
+
+    let request = PromptSubmissionRequest {
+        session_id: sending.session_id.clone(),
+        project,
+        session_title,
+        prompt: sending.prompt.clone(),
+    };
+    let outcome = state.submitter.submit(request).await;
+    match outcome {
+        Ok(PromptSubmitOutcome::Submitted { detail }) => {
+            let now = now_ms();
+            let transitioned = {
+                let mut prompts = state.prompts.write().await;
+                let Some(record) = prompts.get_mut(&prompt_id) else {
+                    return;
+                };
+                match record.status {
+                    PromptStatus::Sending => {
+                        record.status = PromptStatus::Submitted;
+                        record.submitted_at = Some(now);
+                        record.updated_at = now;
+                        record.detail = detail;
+                        Some(record.clone())
+                    }
+                    PromptStatus::Confirmed => {
+                        if record.submitted_at.is_none() {
+                            record.submitted_at = Some(now);
+                        }
+                        if record.detail.is_none() {
+                            record.detail = detail;
+                        }
+                        record.updated_at = now;
+                        None
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(record) = transitioned {
+                emit_prompt_event(
+                    &state,
+                    &record,
+                    "PromptSubmitted",
+                    format!("Prompt submitted: {}", preview(&record.prompt, 120)),
+                )
+                .await;
+                spawn_confirmation_timeout(state, prompt_id);
+            }
+        }
+        Ok(PromptSubmitOutcome::Uncertain { detail }) => {
+            mark_uncertain(&state, &prompt_id, Some(detail), "delivery uncertain").await;
+        }
+        Err(error) => {
+            fail_prompt(&state, &prompt_id, &error).await;
+        }
+    }
+}
+
+async fn fail_prompt(state: &Arc<AppState>, prompt_id: &str, error: &str) {
+    let record = {
+        let mut prompts = state.prompts.write().await;
+        let Some(record) = prompts.get_mut(prompt_id) else {
+            return;
+        };
+        if record.status != PromptStatus::Sending {
+            return;
+        }
+        record.status = PromptStatus::Failed;
+        record.updated_at = now_ms();
+        record.error = Some(truncate_error(error));
+        record.clone()
+    };
+    emit_prompt_event(
+        state,
+        &record,
+        "PromptFailed",
+        format!("Prompt failed: {}", preview(&record.prompt, 100)),
+    )
+    .await;
+}
+
+async fn mark_uncertain(
+    state: &Arc<AppState>,
+    prompt_id: &str,
+    detail: Option<String>,
+    summary: &str,
+) {
+    let record = {
+        let mut prompts = state.prompts.write().await;
+        let Some(record) = prompts.get_mut(prompt_id) else {
+            return;
+        };
+        if record.status != PromptStatus::Sending {
+            return;
+        }
+        record.status = PromptStatus::DeliveryUncertain;
+        record.updated_at = now_ms();
+        record.detail = detail;
+        record.clone()
+    };
+    emit_prompt_event(
+        state,
+        &record,
+        "PromptDeliveryUncertain",
+        format!("{summary}: {}", preview(&record.prompt, 100)),
+    )
+    .await;
+}
+
+fn spawn_confirmation_timeout(state: Arc<AppState>, prompt_id: String) {
+    let wait = Duration::from_millis(state.config.prompt_confirm_timeout_ms);
+    tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
+        let record = {
+            let mut prompts = state.prompts.write().await;
+            let Some(record) = prompts.get_mut(&prompt_id) else {
+                return;
+            };
+            if record.status != PromptStatus::Submitted {
+                return;
+            }
+            record.status = PromptStatus::DeliveryUncertain;
+            record.updated_at = now_ms();
+            record.detail = Some("no confirmation from Claude Code before timeout".to_string());
+            record.clone()
+        };
+        emit_prompt_event(
+            &state,
+            &record,
+            "PromptDeliveryUncertain",
+            format!("Delivery unconfirmed: {}", preview(&record.prompt, 100)),
+        )
+        .await;
+    });
+}
+
+/// Called after a `UserPromptSubmit` hook event. Confirms the newest in-flight
+/// remote prompt for this session whose text exactly matches the hook payload.
+pub(crate) async fn confirm_prompt_from_hook(
+    state: &Arc<AppState>,
+    session_id: &str,
+    prompt_text: &str,
+    claude_prompt_id: Option<&str>,
+) -> bool {
+    let now = now_ms();
+    let matched = {
+        let mut prompts = state.prompts.write().await;
+        let mut candidates: Vec<&mut PromptRecord> = prompts
+            .values_mut()
+            .filter(|p| {
+                p.session_id == session_id
+                    && p.prompt.trim() == prompt_text.trim()
+                    && matches!(p.status, PromptStatus::Sending | PromptStatus::Submitted)
+            })
+            .collect();
+        candidates.sort_by_key(|p| p.created_at);
+        if let Some(record) = candidates.last_mut() {
+            record.status = PromptStatus::Confirmed;
+            record.confirmed_at = Some(now);
+            record.updated_at = now;
+            record.claude_prompt_id = claude_prompt_id.map(str::to_string);
+            Some((
+                record.id.clone(),
+                record.prompt.clone(),
+                record.client_request_id.clone(),
+            ))
+        } else {
+            None
+        }
+    };
+    if let Some((id, text, client_request_id)) = matched {
+        let _ = state
+            .emit(
+                session_id,
+                "PromptConfirmed",
+                format!("Prompt confirmed: {}", preview(&text, 120)),
+                Some(json!({
+                    "prompt_id": id,
+                    "client_request_id": client_request_id,
+                    "claude_prompt_id": claude_prompt_id,
+                    "status": "CONFIRMED",
+                })),
+            )
+            .await;
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) async fn list_session_prompts(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+) -> Response {
+    {
+        let inner = state.inner.read().await;
+        if !inner.sessions.contains_key(&session_id) {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                "session not found",
+            );
+        }
+    }
+    let prompts = state.prompts.read().await;
+    let mut list: Vec<PromptRecord> = prompts
+        .values()
+        .filter(|p| p.session_id == session_id)
+        .cloned()
+        .collect();
+    drop(prompts);
+    list.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+    list.truncate(100);
+    Json(json!({ "prompts": list })).into_response()
+}
+
+pub(crate) async fn get_prompt(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let prompts = state.prompts.read().await;
+    match prompts.get(&id) {
+        Some(prompt) => Json(json!({ "prompt": prompt })).into_response(),
+        None => error_response(
+            StatusCode::NOT_FOUND,
+            "prompt_not_found",
+            "prompt not found",
+        ),
+    }
+}

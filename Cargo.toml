@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/backend",
     "crates/claude-hooks",
+    "crates/windows-automation",
 ]
 
 [workspace.package]

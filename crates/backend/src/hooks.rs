@@ -1,0 +1,344 @@
+//! Hook ingestion: non-blocking lifecycle events and blocking permission interactions.
+
+use crate::interactions::{
+    await_interaction_decision, permission_hook_payload, register_interaction,
+};
+use crate::model::*;
+use crate::prompts::confirm_prompt_from_hook;
+use crate::state::*;
+use axum::{
+    extract::{ConnectInfo, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use uuid::Uuid;
+
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct IngestQuery {
+    pub wait: Option<String>,
+}
+
+fn is_truthy(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+pub(crate) async fn ingest_hook(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Query(query): Query<IngestQuery>,
+    Json(payload): Json<Value>,
+) -> Response {
+    // Hook ingestion is a local-only interface: never reachable from the network.
+    if !addr.ip().is_loopback() {
+        return (StatusCode::FORBIDDEN, "hook ingest is loopback-only").into_response();
+    }
+
+    let Some(session_id) = str_field(&payload, "session_id").filter(|s| !s.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "missing session_id").into_response();
+    };
+    let Some(hook_event) = str_field(&payload, "hook_event_name").filter(|s| !s.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "missing hook_event_name").into_response();
+    };
+
+    let now = now_ms();
+    let cwd = str_field(&payload, "cwd").unwrap_or("").to_string();
+    let transcript_path = str_field(&payload, "transcript_path")
+        .unwrap_or("")
+        .to_string();
+    let session_id = session_id.to_string();
+    let hook_event = hook_event.to_string();
+    let wait_requested = is_truthy(query.wait.as_deref());
+    let mut prompt_for_confirmation: Option<(String, Option<String>)> = None;
+
+    let mut new_interaction: Option<Interaction> = None;
+    let seq: u64;
+    let event: Event;
+    {
+        let mut inner = state.inner.write().await;
+        if !inner.sessions.contains_key(&session_id) {
+            let project = project_name(&cwd);
+            inner.sessions.insert(
+                session_id.clone(),
+                Session {
+                    id: session_id.clone(),
+                    title: project.clone(),
+                    project,
+                    cwd: cwd.clone(),
+                    state: SessionState::Starting,
+                    created_at: now,
+                    last_activity: now,
+                    last_prompt: String::new(),
+                    last_assistant: String::new(),
+                    current_tool: None,
+                    pending_interaction: None,
+                    transcript_path: transcript_path.clone(),
+                },
+            );
+        }
+        seq = inner.seq + 1;
+        inner.seq = seq;
+
+        let kind: String;
+        let summary: String;
+        let mut detail: Option<Value> = None;
+
+        {
+            let session = inner
+                .sessions
+                .get_mut(&session_id)
+                .expect("session inserted above");
+            session.last_activity = now;
+            if !cwd.is_empty() && session.cwd.is_empty() {
+                session.cwd = cwd.clone();
+            }
+            if session.transcript_path.is_empty() && !transcript_path.is_empty() {
+                session.transcript_path = transcript_path;
+            }
+
+            match hook_event.as_str() {
+                "SessionStart" => {
+                    let source = str_field(&payload, "source").unwrap_or("unknown");
+                    session.state = SessionState::Idle;
+                    kind = "SessionStarted".into();
+                    summary = format!("Session started ({source})");
+                    detail = Some(json!({ "source": source }));
+                }
+                "UserPromptSubmit" => {
+                    let prompt = str_field(&payload, "prompt").unwrap_or("");
+                    session.state = SessionState::Running;
+                    session.last_prompt = prompt.to_string();
+                    session.last_assistant.clear();
+                    session.current_tool = None;
+                    session.pending_interaction = None;
+                    if session.title == session.project || session.title.is_empty() {
+                        let title = preview(prompt, 60);
+                        if !title.is_empty() {
+                            session.title = title;
+                        }
+                    }
+                    kind = "PromptSubmitted".into();
+                    summary = preview(prompt, 140);
+                    detail = Some(json!({
+                        "prompt_id": str_field(&payload, "prompt_id"),
+                        "permission_mode": str_field(&payload, "permission_mode"),
+                    }));
+                    prompt_for_confirmation = Some((
+                        prompt.to_string(),
+                        str_field(&payload, "prompt_id").map(str::to_string),
+                    ));
+                }
+                "PreToolUse" => {
+                    let tool = str_field(&payload, "tool_name").unwrap_or("unknown");
+                    let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
+                    let sum = tool_summary(tool, &input);
+                    session.state = SessionState::Running;
+                    session.current_tool = Some(tool.to_string());
+                    kind = "ToolExecutionStarted".into();
+                    summary = sum;
+                    detail = Some(json!({
+                        "tool": tool,
+                        "tool_use_id": str_field(&payload, "tool_use_id"),
+                        "input": input,
+                    }));
+                }
+                "PostToolUse" => {
+                    let tool = str_field(&payload, "tool_name").unwrap_or("unknown");
+                    let duration = payload.get("duration_ms").and_then(Value::as_u64);
+                    session.state = SessionState::Running;
+                    session.current_tool = None;
+                    kind = "ToolExecutionCompleted".into();
+                    summary = match duration {
+                        Some(ms) => format!("{tool} completed in {ms} ms"),
+                        None => format!("{tool} completed"),
+                    };
+                    detail = Some(json!({
+                        "tool": tool,
+                        "tool_use_id": str_field(&payload, "tool_use_id"),
+                        "duration_ms": duration,
+                        "response_preview": payload
+                            .get("tool_response")
+                            .map(|v| preview(&v.to_string(), 300)),
+                    }));
+                }
+                "PostToolUseFailure" => {
+                    let tool = str_field(&payload, "tool_name").unwrap_or("unknown");
+                    let error = payload
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool execution failed");
+                    session.state = SessionState::Running;
+                    session.current_tool = None;
+                    kind = "ToolExecutionFailed".into();
+                    summary = format!("{tool} failed: {}", preview(error, 100));
+                    detail = Some(json!({
+                        "tool": tool,
+                        "tool_use_id": str_field(&payload, "tool_use_id"),
+                        "error": error,
+                    }));
+                }
+                "PermissionRequest" => {
+                    let tool = str_field(&payload, "tool_name").unwrap_or("unknown");
+                    let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
+                    let sum = tool_summary(tool, &input);
+                    let interaction_id = Uuid::new_v4().to_string();
+                    let expires_at = now + state.config.interaction_ttl_ms;
+                    session.state = SessionState::WaitingForPermission;
+                    session.pending_interaction = Some(PendingInteraction {
+                        id: interaction_id.clone(),
+                        kind: "permission".into(),
+                        tool_name: tool.to_string(),
+                        summary: sum.clone(),
+                        created_at: now,
+                        expires_at,
+                    });
+                    new_interaction = Some(Interaction {
+                        id: interaction_id.clone(),
+                        session_id: session_id.clone(),
+                        project: session.project.clone(),
+                        session_title: session.title.clone(),
+                        kind: "permission".into(),
+                        tool_name: tool.to_string(),
+                        tool_input: input.clone(),
+                        permission_suggestions: payload.get("permission_suggestions").cloned(),
+                        summary: sum.clone(),
+                        created_at: now,
+                        expires_at,
+                        status: InteractionStatus::Pending,
+                        resolved_at: None,
+                        resolved_by: None,
+                        resolved_by_name: None,
+                        decision_message: None,
+                    });
+                    kind = "PermissionRequested".into();
+                    summary = sum;
+                    detail = Some(json!({
+                        "interaction_id": interaction_id,
+                        "tool": tool,
+                        "session_id": session_id,
+                        "input": input,
+                        "expires_at": expires_at,
+                    }));
+                }
+                "Notification" => {
+                    let message = str_field(&payload, "message").unwrap_or("Notification");
+                    kind = "NotificationReceived".into();
+                    summary = preview(message, 140);
+                    detail = Some(json!({
+                        "message": message,
+                        "notification_type": str_field(&payload, "notification_type"),
+                    }));
+                }
+                "Stop" => {
+                    let message = str_field(&payload, "last_assistant_message").unwrap_or("");
+                    session.state = SessionState::Completed;
+                    session.current_tool = None;
+                    session.pending_interaction = None;
+                    session.last_assistant = message.to_string();
+                    kind = "AssistantTurnCompleted".into();
+                    summary = if message.is_empty() {
+                        "Turn completed".into()
+                    } else {
+                        preview(message, 140)
+                    };
+                    detail = Some(json!({ "last_assistant_message": message }));
+                }
+                "StopFailure" => {
+                    let error = str_field(&payload, "error")
+                        .or_else(|| str_field(&payload, "reason"))
+                        .unwrap_or("session stopped with an error");
+                    session.state = SessionState::Failed;
+                    session.current_tool = None;
+                    session.pending_interaction = None;
+                    kind = "SessionFailed".into();
+                    summary = preview(error, 140);
+                    detail = Some(json!({ "error": error }));
+                }
+                "TaskCompleted" => {
+                    let task = payload
+                        .get("task")
+                        .and_then(|t| t.get("subject"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Task completed");
+                    kind = "TaskCompleted".into();
+                    summary = preview(task, 140);
+                }
+                "SubagentStart" => {
+                    let agent = str_field(&payload, "agent_type").unwrap_or("subagent");
+                    kind = "SubagentStarted".into();
+                    summary = format!("Subagent started: {agent}");
+                }
+                "SubagentStop" => {
+                    let agent = str_field(&payload, "agent_type").unwrap_or("subagent");
+                    kind = "SubagentStopped".into();
+                    summary = format!("Subagent stopped: {agent}");
+                }
+                "SessionEnd" => {
+                    let reason = str_field(&payload, "reason").unwrap_or("unknown");
+                    session.state = SessionState::Closed;
+                    session.current_tool = None;
+                    session.pending_interaction = None;
+                    kind = "SessionEnded".into();
+                    summary = format!("Session ended ({reason})");
+                    detail = Some(json!({ "reason": reason }));
+                }
+                _ => {
+                    if session.state == SessionState::Starting {
+                        session.state = SessionState::Unknown;
+                    }
+                    kind = "HookReceived".into();
+                    summary = hook_event.clone();
+                }
+            }
+        }
+
+        event = Event {
+            seq,
+            ts_ms: now,
+            session_id: session_id.clone(),
+            kind,
+            summary,
+            detail,
+        };
+        inner.events.push_back(event.clone());
+        while inner.events.len() > MAX_EVENTS {
+            inner.events.pop_front();
+        }
+    }
+
+    if let Some(interaction) = new_interaction {
+        let interaction_id = interaction.id.clone();
+        let expires_at = interaction.expires_at;
+        let rx = register_interaction(&state, interaction).await;
+        let _ = state.tx.send(event);
+        if wait_requested {
+            match await_interaction_decision(&state, &interaction_id, expires_at, rx).await {
+                Some(decision) => {
+                    match permission_hook_payload(decision.status, decision.message.as_deref()) {
+                        Some(payload) => (StatusCode::OK, Json(payload)).into_response(),
+                        // Expired or otherwise unresolved: no stdout, let Claude Code use
+                        // its normal local permission flow.
+                        None => StatusCode::NO_CONTENT.into_response(),
+                    }
+                }
+                None => StatusCode::NO_CONTENT.into_response(),
+            }
+        } else {
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "seq": seq, "interaction_id": interaction_id })),
+            )
+                .into_response()
+        }
+    } else {
+        let _ = state.tx.send(event);
+        if let Some((prompt_text, prompt_id)) = prompt_for_confirmation {
+            confirm_prompt_from_hook(&state, &session_id, &prompt_text, prompt_id.as_deref()).await;
+        }
+        (StatusCode::OK, Json(json!({ "ok": true, "seq": seq }))).into_response()
+    }
+}
