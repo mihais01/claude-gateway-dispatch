@@ -8,8 +8,9 @@ Independent open-source remote control for Claude Code sessions in Claude Deskto
 
 ## Structure
 
-- `crates/backend/` — Rust backend (Axum, Tokio; SQLite/SQLx in later steps). Library in `src/lib.rs`, binary in `src/main.rs`, dashboard asset in `src/dashboard.html`.
-- `crates/claude-hooks/` — `crc-hook` binary: reads Claude Code hook JSON from stdin and forwards it to the local backend.
+- `crates/backend/` — Rust backend (Axum, Tokio; SQLite/SQLx in later steps). Modules: `model`, `state`, `hooks`, `interactions`, `auth`, `prompts`, `automation`, `api`; dashboard asset in `src/dashboard.html`. Local router has hook ingest/pairing/device admin; remote router requires device auth.
+- `crates/claude-hooks/` — `crc-hook` binary: forwards hook JSON to local backend; blocks on `PermissionRequest` wait and prints exact allow/deny JSON, otherwise exits silently for local fallback.
+- `crates/windows-automation/` — `crc-uia` binary: UI Automation `submit-prompt` (active-session verification, draft protection, Send invocation) and `inspect`.
 - `scripts/` — PowerShell 7 development/demo/security scripts.
 - `.githooks/` — repository-owned hooks enabled by `scripts/install-git-hooks.ps1` (`core.hooksPath`).
 - `docs/` — feasibility, plan, status, threat model, decisions. Keep synchronized with implementation.
@@ -25,7 +26,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 pwsh -File scripts/test-tooling.ps1
 pwsh -File scripts/security-check.ps1 -All -History
-pwsh -File scripts/demo.ps1
+pwsh -File scripts/demo.ps1                # Step 3 demo; -AutoDecision approve|reject for smoke
 ```
 
 ## Rules

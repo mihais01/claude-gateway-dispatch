@@ -29,12 +29,12 @@ Do not include live API keys, tokens, private keys, personal email addresses, pr
 
 ## Known security limitations (current pre-release state)
 
-- The Step 1 demo backend has **no authentication** on its read-only dashboard/API. It is intended only for loopback and a private Tailscale network, and must not be exposed to the public internet or via port forwarding/Tailscale Funnel. Device pairing and authentication are planned before remote control features ship.
-- The demo listens on a Tailscale address for convenience; anyone on the same tailnet can read the dashboard until authentication is added.
+- State (devices, pairing challenges, sessions, interactions, prompts) is **in memory** in the Step 3 slice; restarting the backend clears devices and pending state. Do not expose the remote listener beyond loopback/Tailscale; no port forwarding or Tailscale Funnel.
+- Remote APIs require a paired device token (Bearer header or HttpOnly cookie), but there is no pairing-attempt rate limiting yet. The cookie has no `Secure` flag because the private transport is HTTP over Tailscale.
 - Hook ingestion is restricted to the loopback listener plus a loopback peer check. Authenticated local IPC (restricted named pipe) is planned before production use.
-- Claude Desktop UI automation, remote prompt submission, and remote permission resolution are not implemented yet. Feasibility findings and limitations are tracked in [docs/FEASIBILITY.md](docs/FEASIBILITY.md).
-- Persistent permission changes must be disabled by default and require separate authorization. Remote approvals must never be automatic fallbacks on timeout or backend failure.
-- Notifications (when added) carry no authority: a notification URL or action alone must never authorize command execution.
+- Remote permission approval is implemented and verified for `PermissionRequest`; `AskUserQuestion` and `ExitPlanMode` remote answering are not implemented/verified yet. Persistent permission changes (`updatedPermissions`) are deliberately not offered. Remote approvals never auto-approve on timeout, expiry, or backend failure.
+- `crc-uia` prompt submission currently only targets the **active** Claude Desktop Code session after verifying title and project folder; it refuses non-matching targets, offscreen windows, and non-empty local drafts. Minimized/locked-workstation behavior is not yet tested and Windows security boundaries must never be bypassed.
+- Notifications (when added) carry no authority: a notification URL or action alone must never authorize command execution. Feasibility findings and limitations are tracked in [docs/FEASIBILITY.md](docs/FEASIBILITY.md).
 
 ## Security design and threat model
 

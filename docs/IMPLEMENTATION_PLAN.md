@@ -33,14 +33,37 @@ Intentionally deferred: persistence, authentication, blocking interactions, prom
 
 Still open feasibility gates (tracked in Step 3): interactive Desktop hook round trips (`PermissionRequest`, `AskUserQuestion`, `ExitPlanMode`), Desktop session ↔ hook `session_id` correlation, composer/session-list UIA selectors, minimized/locked-screen behavior.
 
-## Step 3 — Minimal end-to-end remote interaction slice
+## Step 3 — Minimal end-to-end remote interaction slice (done)
 
-- Verify interactive Claude Desktop hook round trips and map session list + composer via UIA RawView.
-- Blocking permission hook with pending interaction stored in backend and resolved from the dashboard (approve/reject), validated against session + interaction ID + expiration, with no-auto-approve fallback.
-- Remote prompt submission into a verified existing session with delivery state tracking.
-- Minimal device pairing/authentication for the remote listener.
+- Pairing and authentication: loopback-only single-use pairing challenges, authenticated remote listener (Bearer token + HttpOnly cookie, SHA-256 token hash), device listing/revocation, SSE termination on revocation.
+- Permission interactions: blocking `PermissionRequest` hook relay (`crc-hook` `?wait=1`), backend pending interactions with expiry/duplicate/cross-session checks, dashboard approve-once/reject-with-explanation, exact allow/deny hook JSON, no-auto-approve fallbacks.
+- Prompt submission: `POST /api/v1/sessions/{id}/prompts` with delivery states, `client_request_id` idempotency, hook confirmation, timeout-to-uncertain, and `crc-uia` Windows UI Automation helper with active-session title/project verification, draft protection, and Send invocation.
+- Dashboard updated with pairing screen, pending permission cards, composer/drafts, prompt states, pairing code panel and device revocation.
+- Tests: 12 backend Step 3 tests, 1 automation adapter test, 7 hook relay integration tests, existing suites; live probes: real Claude CLI permission approve/reject loop through paired remote API, live `crc-uia` prompt into a Claude Desktop session with transcript verification.
 
-Demo/check: approve/reject a harmless tool request from the phone and send a prompt from the phone into a live Desktop session, with verified execution.
+Limitations (documented in `docs/FEASIBILITY.md`): state in memory; prompt submission only targets the active Desktop session with title+project matching (no session-ID ↔ UI mapping); combined Desktop hooks + UIA confirmation in the same session not exercised live; `AskUserQuestion`/`ExitPlanMode` still pending interactive Desktop validation; minimized/locked behavior untested; Flutter app pending.
+
+## Step 4 — Production backend
+
+- SQLite persistence (SQLx migrations, events, interactions, devices, prompts, prompt history), explicit state machine, idempotent event processing, crash recovery after restart, audit log, pairing rate limiting, configurable config/data/log locations, OpenAPI specification, WebSocket stream with cursors.
+
+## Step 5 — Android application (Flutter)
+
+- Dashboard, session conversation view, permission and question interfaces, prompt composer with drafts/history, settings, pairing flow, secure credential storage, dark/light themes, release APK signing.
+
+## Step 6 — Notifications
+
+- Provider abstraction with self-hosted ntfy, priorities, dedup, quiet hours, reminders, privacy-safe default content, deep links, screen-off delivery validation over Tailscale.
+
+## Step 7 — Windows integration hardening and security hardening
+
+- Reliable session-ID ↔ Desktop session mapping and non-active session selection, UI Automation adapter version-aware self-checks, serialized operations, locked/minimized probes, interactive `AskUserQuestion`/`ExitPlanMode` hook verification.
+- Threat model review, dependency audit/license policy (`cargo deny`), adversarial tests, permission-flow review.
+
+## Step 8 — Installation, CI/CD and open-source release
+
+- Windows installer/updater/uninstaller, startup registration, hook installation/merge/rollback, doctor/diagnostic export.
+- GitHub Actions expansion (release/docs/Android), dependency notices, release artifacts + checksums, complete user/contributor documentation, clean-machine and real-environment E2E validation, public publication when repository ownership access is available.
 
 ## Step 4 — Production backend
 
