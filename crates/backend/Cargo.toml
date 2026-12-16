@@ -16,7 +16,16 @@ tokio.workspace = true
 tokio-stream.workspace = true
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }
+tracing-appender = "0.2"
+futures-util = "0.3"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+yaml-rust2 = "0.13"
+tokio-tungstenite = "0.24"
+futures-util = "0.3"

@@ -45,19 +45,25 @@ pub(crate) async fn register_interaction(
     // Waiter is registered before the interaction is visible so a resolver
     // that runs immediately after insertion always finds the sender.
     state.waiters.lock().await.insert(id.clone(), tx);
-    let mut map = state.interactions.write().await;
-    map.insert(id, interaction);
-    if map.len() > MAX_INTERACTIONS {
-        let mut resolved: Vec<(u64, String)> = map
-            .values()
-            .filter(|i| i.status != InteractionStatus::Pending)
-            .map(|i| (i.created_at, i.id.clone()))
-            .collect();
-        resolved.sort();
-        let excess = map.len() - MAX_INTERACTIONS;
-        for (_, old_id) in resolved.into_iter().take(excess) {
-            map.remove(&old_id);
+    let stored = {
+        let mut map = state.interactions.write().await;
+        map.insert(id, interaction.clone());
+        if map.len() > MAX_INTERACTIONS {
+            let mut resolved: Vec<(u64, String)> = map
+                .values()
+                .filter(|i| i.status != InteractionStatus::Pending)
+                .map(|i| (i.created_at, i.id.clone()))
+                .collect();
+            resolved.sort();
+            let excess = map.len() - MAX_INTERACTIONS;
+            for (_, old_id) in resolved.into_iter().take(excess) {
+                map.remove(&old_id);
+            }
         }
+        interaction
+    };
+    if let Err(error) = state.save_interaction(&stored).await {
+        tracing::error!(error = %error, interaction_id = %stored.id, "failed to persist interaction");
     }
     rx
 }
@@ -109,7 +115,20 @@ pub(crate) async fn expire_interaction(
         },
     )
     .await;
+    if let Err(error) = state.save_interaction(&updated).await {
+        tracing::error!(error = %error, interaction_id = %updated.id, "failed to persist expired interaction");
+    }
     clear_session_pending(state, &updated.session_id, interaction_id).await;
+    state
+        .audit(
+            "interaction.expired",
+            None,
+            Some(&updated.session_id),
+            Some(&updated.id),
+            None,
+            Some(json!({ "tool": updated.tool_name, "kind": updated.kind })),
+        )
+        .await;
     let _ = state
         .emit(
             &updated.session_id,
@@ -351,21 +370,32 @@ pub(crate) async fn respond_interaction(
                 ),
             );
         }
+        let previous = interaction.clone();
         if interaction.expires_at <= now {
             interaction.status = InteractionStatus::Expired;
             interaction.resolved_at = Some(now);
-            interaction.clone()
         } else {
             interaction.status = desired_status;
             interaction.resolved_at = Some(now);
             interaction.resolved_by = Some(device.id.clone());
             interaction.resolved_by_name = Some(device.name.clone());
             interaction.decision_message = message.clone();
-            interaction.clone()
         }
+        (interaction.clone(), previous)
     };
+    let (updated, previous) = updated;
 
     if updated.status == InteractionStatus::Expired {
+        if let Err(error) = state.save_interaction(&updated).await {
+            tracing::error!(error = %error, interaction_id = %updated.id, "failed to persist expired interaction");
+            let mut map = state.interactions.write().await;
+            map.insert(id.clone(), previous);
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "persistence_failed",
+                "failed to persist interaction expiry",
+            );
+        }
         notify_waiter(
             &state,
             &id,
@@ -376,6 +406,16 @@ pub(crate) async fn respond_interaction(
         )
         .await;
         clear_session_pending(&state, &updated.session_id, &id).await;
+        state
+            .audit(
+                "interaction.expired",
+                Some(&device),
+                Some(&updated.session_id),
+                Some(&updated.id),
+                None,
+                Some(json!({ "tool": updated.tool_name, "kind": updated.kind })),
+            )
+            .await;
         let _ = state
             .emit(
                 &updated.session_id,
@@ -399,6 +439,21 @@ pub(crate) async fn respond_interaction(
         );
     }
 
+    let outcome = if updated.status == InteractionStatus::Approved {
+        "approved"
+    } else {
+        "rejected"
+    };
+    if let Err(error) = state.save_interaction(&updated).await {
+        tracing::error!(error = %error, interaction_id = %updated.id, "failed to persist resolved interaction");
+        let mut map = state.interactions.write().await;
+        map.insert(id.clone(), previous);
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "persistence_failed",
+            "failed to persist interaction decision",
+        );
+    }
     notify_waiter(
         &state,
         &id,
@@ -409,12 +464,21 @@ pub(crate) async fn respond_interaction(
     )
     .await;
     clear_session_pending(&state, &updated.session_id, &id).await;
+    state
+        .audit(
+            "interaction.resolved",
+            Some(&device),
+            Some(&updated.session_id),
+            Some(&updated.id),
+            None,
+            Some(json!({
+                "outcome": outcome,
+                "tool": updated.tool_name,
+                "local": device.local,
+            })),
+        )
+        .await;
 
-    let outcome = if updated.status == InteractionStatus::Approved {
-        "approved"
-    } else {
-        "rejected"
-    };
     let _ = state
         .emit(
             &updated.session_id,

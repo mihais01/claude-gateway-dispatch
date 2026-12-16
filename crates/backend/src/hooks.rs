@@ -14,6 +14,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -25,6 +26,50 @@ pub(crate) struct IngestQuery {
 
 fn is_truthy(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Builds a stable idempotency key from hook payload fields that carry a strong
+/// identifier. Events without prompt_id/tool_use_id are never deduplicated.
+fn hook_dedupe_key(payload: &Value, hook_event: &str, session_id: &str) -> Option<String> {
+    let prompt_id = str_field(payload, "prompt_id");
+    let tool_use_id = str_field(payload, "tool_use_id");
+    if prompt_id.is_none() && tool_use_id.is_none() {
+        return None;
+    }
+    let tool_input = payload
+        .get("tool_input")
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    let material = format!(
+        "{hook_event}|{session_id}|{}|{}|{}|{}|{}|{}",
+        prompt_id.unwrap_or(""),
+        tool_use_id.unwrap_or(""),
+        str_field(payload, "source").unwrap_or(""),
+        str_field(payload, "reason").unwrap_or(""),
+        str_field(payload, "tool_name").unwrap_or(""),
+        tool_input
+    );
+    let digest = Sha256::digest(material.as_bytes());
+    let mut key = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(key, "{byte:02x}");
+    }
+    Some(key)
+}
+
+fn set_session_state(session: &mut Session, next: SessionState, hook_event: &str) {
+    let previous = session.state;
+    if !previous.can_transition_to(next) {
+        tracing::warn!(
+            session_id = %session.id,
+            ?previous,
+            ?next,
+            hook_event,
+            "session state transition outside documented graph"
+        );
+    }
+    session.state = next;
 }
 
 pub(crate) async fn ingest_hook(
@@ -55,9 +100,22 @@ pub(crate) async fn ingest_hook(
     let wait_requested = is_truthy(query.wait.as_deref());
     let mut prompt_for_confirmation: Option<(String, Option<String>)> = None;
 
+    let dedupe_key = hook_dedupe_key(&payload, &hook_event, &session_id);
+    if let Some(key) = dedupe_key.as_deref() {
+        if let Some(seq) = state.hook_dedupe_lookup(key).await {
+            tracing::debug!(%session_id, %hook_event, seq, "duplicate hook payload ignored");
+            return (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "duplicate": true, "seq": seq })),
+            )
+                .into_response();
+        }
+    }
+
     let mut new_interaction: Option<Interaction> = None;
     let seq: u64;
     let event: Event;
+    let session_snapshot: Option<Session>;
     {
         let mut inner = state.inner.write().await;
         if !inner.sessions.contains_key(&session_id) {
@@ -103,14 +161,14 @@ pub(crate) async fn ingest_hook(
             match hook_event.as_str() {
                 "SessionStart" => {
                     let source = str_field(&payload, "source").unwrap_or("unknown");
-                    session.state = SessionState::Idle;
+                    set_session_state(session, SessionState::Idle, &hook_event);
                     kind = "SessionStarted".into();
                     summary = format!("Session started ({source})");
                     detail = Some(json!({ "source": source }));
                 }
                 "UserPromptSubmit" => {
                     let prompt = str_field(&payload, "prompt").unwrap_or("");
-                    session.state = SessionState::Running;
+                    set_session_state(session, SessionState::Running, &hook_event);
                     session.last_prompt = prompt.to_string();
                     session.last_assistant.clear();
                     session.current_tool = None;
@@ -136,7 +194,7 @@ pub(crate) async fn ingest_hook(
                     let tool = str_field(&payload, "tool_name").unwrap_or("unknown");
                     let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
                     let sum = tool_summary(tool, &input);
-                    session.state = SessionState::Running;
+                    set_session_state(session, SessionState::Running, &hook_event);
                     session.current_tool = Some(tool.to_string());
                     kind = "ToolExecutionStarted".into();
                     summary = sum;
@@ -149,7 +207,7 @@ pub(crate) async fn ingest_hook(
                 "PostToolUse" => {
                     let tool = str_field(&payload, "tool_name").unwrap_or("unknown");
                     let duration = payload.get("duration_ms").and_then(Value::as_u64);
-                    session.state = SessionState::Running;
+                    set_session_state(session, SessionState::Running, &hook_event);
                     session.current_tool = None;
                     kind = "ToolExecutionCompleted".into();
                     summary = match duration {
@@ -171,7 +229,7 @@ pub(crate) async fn ingest_hook(
                         .get("error")
                         .and_then(Value::as_str)
                         .unwrap_or("tool execution failed");
-                    session.state = SessionState::Running;
+                    set_session_state(session, SessionState::Running, &hook_event);
                     session.current_tool = None;
                     kind = "ToolExecutionFailed".into();
                     summary = format!("{tool} failed: {}", preview(error, 100));
@@ -187,7 +245,7 @@ pub(crate) async fn ingest_hook(
                     let sum = tool_summary(tool, &input);
                     let interaction_id = Uuid::new_v4().to_string();
                     let expires_at = now + state.config.interaction_ttl_ms;
-                    session.state = SessionState::WaitingForPermission;
+                    set_session_state(session, SessionState::WaitingForPermission, &hook_event);
                     session.pending_interaction = Some(PendingInteraction {
                         id: interaction_id.clone(),
                         kind: "permission".into(),
@@ -235,7 +293,7 @@ pub(crate) async fn ingest_hook(
                 }
                 "Stop" => {
                     let message = str_field(&payload, "last_assistant_message").unwrap_or("");
-                    session.state = SessionState::Completed;
+                    set_session_state(session, SessionState::Completed, &hook_event);
                     session.current_tool = None;
                     session.pending_interaction = None;
                     session.last_assistant = message.to_string();
@@ -251,7 +309,7 @@ pub(crate) async fn ingest_hook(
                     let error = str_field(&payload, "error")
                         .or_else(|| str_field(&payload, "reason"))
                         .unwrap_or("session stopped with an error");
-                    session.state = SessionState::Failed;
+                    set_session_state(session, SessionState::Failed, &hook_event);
                     session.current_tool = None;
                     session.pending_interaction = None;
                     kind = "SessionFailed".into();
@@ -279,7 +337,7 @@ pub(crate) async fn ingest_hook(
                 }
                 "SessionEnd" => {
                     let reason = str_field(&payload, "reason").unwrap_or("unknown");
-                    session.state = SessionState::Closed;
+                    set_session_state(session, SessionState::Closed, &hook_event);
                     session.current_tool = None;
                     session.pending_interaction = None;
                     kind = "SessionEnded".into();
@@ -288,7 +346,7 @@ pub(crate) async fn ingest_hook(
                 }
                 _ => {
                     if session.state == SessionState::Starting {
-                        session.state = SessionState::Unknown;
+                        set_session_state(session, SessionState::Unknown, &hook_event);
                     }
                     kind = "HookReceived".into();
                     summary = hook_event.clone();
@@ -308,13 +366,23 @@ pub(crate) async fn ingest_hook(
         while inner.events.len() > MAX_EVENTS {
             inner.events.pop_front();
         }
+        session_snapshot = inner.sessions.get(&session_id).cloned();
+    }
+
+    if let Some(session) = &session_snapshot {
+        if let Err(error) = state.save_session(session).await {
+            tracing::error!(error = %error, session_id = %session_id, "failed to persist session");
+        }
     }
 
     if let Some(interaction) = new_interaction {
         let interaction_id = interaction.id.clone();
         let expires_at = interaction.expires_at;
         let rx = register_interaction(&state, interaction).await;
-        let _ = state.tx.send(event);
+        state.publish_event(event).await;
+        if let Some(key) = dedupe_key.as_deref() {
+            state.hook_dedupe_record(key, seq).await;
+        }
         if wait_requested {
             match await_interaction_decision(&state, &interaction_id, expires_at, rx).await {
                 Some(decision) => {
@@ -335,7 +403,10 @@ pub(crate) async fn ingest_hook(
                 .into_response()
         }
     } else {
-        let _ = state.tx.send(event);
+        state.publish_event(event).await;
+        if let Some(key) = dedupe_key.as_deref() {
+            state.hook_dedupe_record(key, seq).await;
+        }
         if let Some((prompt_text, prompt_id)) = prompt_for_confirmation {
             confirm_prompt_from_hook(&state, &session_id, &prompt_text, prompt_id.as_deref()).await;
         }

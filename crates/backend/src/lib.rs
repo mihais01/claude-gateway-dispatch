@@ -8,31 +8,34 @@
 mod api;
 mod auth;
 mod automation;
+mod config;
 mod hooks;
 mod interactions;
 mod model;
 mod prompts;
 mod state;
+mod store;
 
 pub use auth::AuthDevice;
 pub use automation::CommandPromptSubmitter;
+pub use config::{default_dirs, load_config, resolve_config, EffectiveConfig, FileConfig};
 pub use interactions::expire_interactions;
 pub use model::{
-    Event, Interaction, InteractionStatus, PendingInteraction, PromptRecord, PromptStatus,
-    PublicDevice, Session, SessionState,
+    AuditEntry, Event, Interaction, InteractionStatus, PendingInteraction, PromptRecord,
+    PromptStatus, PublicDevice, Session, SessionState,
 };
 pub use prompts::{
     PromptSubmissionRequest, PromptSubmitOutcome, PromptSubmitter, UnavailablePromptSubmitter,
 };
 pub use state::{
-    new_state, new_state_with, AppState, Config, DeviceRecord, InteractionDecision,
-    PairingChallenge,
+    new_state, new_state_with, open_persistent_state, AppState, Config, DeviceRecord,
+    InteractionDecision, PairingChallenge,
 };
 
 use api::{
     auth_status, create_pairing_challenge, dashboard, get_interaction, get_prompt, get_session,
-    health, ingest_hook, list_devices, list_session_prompts, list_sessions, pair_complete,
-    respond_interaction, revoke_device, sse_events, submit_prompt,
+    health, ingest_hook, list_audit, list_devices, list_session_prompts, list_sessions,
+    pair_complete, respond_interaction, revoke_device, sse_events, submit_prompt, ws_events,
 };
 use axum::{
     extract::Extension,
@@ -63,6 +66,8 @@ pub fn build_local_router(state: Arc<AppState>) -> Router {
             post(respond_interaction),
         )
         .route("/api/v1/events", get(sse_events))
+        .route("/api/v1/ws", get(ws_events))
+        .route("/api/v1/audit", get(list_audit))
         .route("/api/v1/hooks/ingest", post(ingest_hook))
         .route("/api/v1/pairing/challenges", post(create_pairing_challenge))
         .route("/api/v1/devices", get(list_devices))
@@ -92,6 +97,8 @@ pub fn build_remote_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/devices", get(list_devices))
         .route("/api/v1/devices/{id}", delete(revoke_device))
         .route("/api/v1/events", get(sse_events))
+        .route("/api/v1/ws", get(ws_events))
+        .route("/api/v1/audit", get(list_audit))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,

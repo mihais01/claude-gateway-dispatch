@@ -1,0 +1,326 @@
+//! Configuration loading: defaults < TOML file < environment overrides.
+
+use crate::automation::CommandPromptSubmitter;
+use crate::prompts::PromptSubmitter;
+use crate::state::Config;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct FileConfig {
+    pub bind_local: Option<String>,
+    pub bind_remote: Option<String>,
+    pub data_dir: Option<String>,
+    pub log_dir: Option<String>,
+    pub database_path: Option<String>,
+    pub log_level: Option<String>,
+    pub uia_command: Option<String>,
+    pub interaction_ttl_ms: Option<u64>,
+    pub pairing_ttl_ms: Option<u64>,
+    pub prompt_confirm_timeout_ms: Option<u64>,
+    pub automation_submit_timeout_ms: Option<u64>,
+    pub event_retention_days: Option<u64>,
+    pub pairing_rate_limit_attempts: Option<u32>,
+    pub pairing_rate_limit_window_ms: Option<u64>,
+    pub pairing_global_rate_limit_attempts: Option<u32>,
+}
+
+#[derive(Clone)]
+pub struct EffectiveConfig {
+    pub bind_local: String,
+    pub bind_remote: Option<String>,
+    pub config: Config,
+    pub submitter: Arc<dyn PromptSubmitter>,
+    pub database_path: PathBuf,
+    pub data_dir: PathBuf,
+    pub log_dir: PathBuf,
+    pub log_level: String,
+    pub config_path: Option<PathBuf>,
+}
+
+pub type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn env_value(env: EnvLookup<'_>, key: &str) -> Option<String> {
+    non_empty(env(key))
+}
+
+fn env_parsed<T: std::str::FromStr>(env: EnvLookup<'_>, key: &str) -> Result<Option<T>, String> {
+    match env_value(env, key) {
+        Some(raw) => raw
+            .parse::<T>()
+            .map(Some)
+            .map_err(|_| format!("invalid value for {key}: {raw}")),
+        None => Ok(None),
+    }
+}
+
+fn resolve_path(value: &str, base: Option<&Path>) -> PathBuf {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        path
+    } else if let Some(base) = base {
+        base.join(path)
+    } else {
+        path
+    }
+}
+
+/// OS-convention directories: (config_dir, data_dir, log_dir).
+pub fn default_dirs(env: EnvLookup<'_>) -> (PathBuf, PathBuf, PathBuf) {
+    let config_dir = if let Some(appdata) = env_value(env, "APPDATA") {
+        PathBuf::from(appdata).join("claude-remote-control")
+    } else if let Some(xdg) = env_value(env, "XDG_CONFIG_HOME") {
+        PathBuf::from(xdg).join("claude-remote-control")
+    } else {
+        PathBuf::from(env_value(env, "HOME").unwrap_or_else(|| ".".to_string()))
+            .join(".config")
+            .join("claude-remote-control")
+    };
+    let data_dir = if let Some(local) = env_value(env, "LOCALAPPDATA") {
+        PathBuf::from(local)
+            .join("claude-remote-control")
+            .join("data")
+    } else if let Some(xdg) = env_value(env, "XDG_DATA_HOME") {
+        PathBuf::from(xdg).join("claude-remote-control")
+    } else {
+        PathBuf::from(env_value(env, "HOME").unwrap_or_else(|| ".".to_string()))
+            .join(".local")
+            .join("share")
+            .join("claude-remote-control")
+    };
+    let log_dir = if let Some(local) = env_value(env, "LOCALAPPDATA") {
+        PathBuf::from(local)
+            .join("claude-remote-control")
+            .join("logs")
+    } else if let Some(xdg) = env_value(env, "XDG_STATE_HOME") {
+        PathBuf::from(xdg)
+            .join("claude-remote-control")
+            .join("logs")
+    } else {
+        PathBuf::from(env_value(env, "HOME").unwrap_or_else(|| ".".to_string()))
+            .join(".local")
+            .join("state")
+            .join("claude-remote-control")
+            .join("logs")
+    };
+    (config_dir, data_dir, log_dir)
+}
+
+pub fn parse_file_config(text: &str) -> Result<FileConfig, String> {
+    toml::from_str::<FileConfig>(text).map_err(|e| format!("invalid config TOML: {e}"))
+}
+
+/// Resolves defaults, optional file values, and environment overrides.
+pub fn resolve_config(file: FileConfig, env: EnvLookup<'_>) -> Result<EffectiveConfig, String> {
+    let defaults = Config::default();
+    let (_, default_data_dir, default_log_dir) = default_dirs(env);
+
+    let bind_local = env_value(env, "CRC_BIND_LOCAL")
+        .or(file.bind_local)
+        .unwrap_or_else(|| "127.0.0.1:8787".to_string());
+    let bind_remote = env_value(env, "CRC_BIND_REMOTE").or(file.bind_remote);
+    let bind_remote = non_empty(bind_remote);
+
+    let data_dir = env_value(env, "CRC_DATA_DIR")
+        .or(file.data_dir)
+        .map(PathBuf::from)
+        .unwrap_or(default_data_dir);
+    let log_dir = env_value(env, "CRC_LOG_DIR")
+        .or(file.log_dir)
+        .map(PathBuf::from)
+        .unwrap_or(default_log_dir);
+
+    let database_path = match env_value(env, "CRC_DATABASE_PATH").or(file.database_path) {
+        Some(raw) => resolve_path(&raw, Some(&data_dir)),
+        None => data_dir.join("claude-remote-control.sqlite3"),
+    };
+    let log_level = env_value(env, "CRC_LOG_LEVEL")
+        .or(file.log_level)
+        .unwrap_or_else(|| "info".to_string());
+    let uia_command = env_value(env, "CRC_UIA_COMMAND").or(file.uia_command);
+
+    let config = Config {
+        interaction_ttl_ms: env_parsed(env, "CRC_INTERACTION_TTL_MS")?
+            .or(file.interaction_ttl_ms)
+            .unwrap_or(defaults.interaction_ttl_ms),
+        pairing_ttl_ms: env_parsed(env, "CRC_PAIRING_TTL_MS")?
+            .or(file.pairing_ttl_ms)
+            .unwrap_or(defaults.pairing_ttl_ms),
+        prompt_confirm_timeout_ms: env_parsed(env, "CRC_PROMPT_CONFIRM_TIMEOUT_MS")?
+            .or(file.prompt_confirm_timeout_ms)
+            .unwrap_or(defaults.prompt_confirm_timeout_ms),
+        automation_submit_timeout_ms: env_parsed(env, "CRC_PROMPT_SUBMIT_TIMEOUT_MS")?
+            .or(file.automation_submit_timeout_ms)
+            .unwrap_or(defaults.automation_submit_timeout_ms),
+        event_retention_days: env_parsed(env, "CRC_EVENT_RETENTION_DAYS")?
+            .or(file.event_retention_days)
+            .unwrap_or(defaults.event_retention_days),
+        pairing_rate_limit_attempts: env_parsed(env, "CRC_PAIRING_RATE_LIMIT_ATTEMPTS")?
+            .or(file.pairing_rate_limit_attempts)
+            .unwrap_or(defaults.pairing_rate_limit_attempts),
+        pairing_rate_limit_window_ms: env_parsed(env, "CRC_PAIRING_RATE_LIMIT_WINDOW_MS")?
+            .or(file.pairing_rate_limit_window_ms)
+            .unwrap_or(defaults.pairing_rate_limit_window_ms),
+        pairing_global_rate_limit_attempts: env_parsed(
+            env,
+            "CRC_PAIRING_GLOBAL_RATE_LIMIT_ATTEMPTS",
+        )?
+        .or(file.pairing_global_rate_limit_attempts)
+        .unwrap_or(defaults.pairing_global_rate_limit_attempts),
+    };
+    let submitter = CommandPromptSubmitter::resolve(
+        uia_command.as_deref(),
+        std::time::Duration::from_millis(config.automation_submit_timeout_ms),
+    );
+
+    Ok(EffectiveConfig {
+        bind_local,
+        bind_remote,
+        config,
+        submitter,
+        database_path,
+        data_dir,
+        log_dir,
+        log_level,
+        config_path: None,
+    })
+}
+
+/// Loads configuration from CLI (`--config <path>`), file, and environment.
+pub fn load_config(args: &[String], env: EnvLookup<'_>) -> Result<EffectiveConfig, String> {
+    let mut explicit_config: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--config" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --config".to_string())?;
+                explicit_config = Some(PathBuf::from(value));
+                index += 2;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    let (default_config_dir, _, _) = default_dirs(env);
+    let candidate = explicit_config
+        .clone()
+        .or_else(|| env_value(env, "CRC_CONFIG_PATH").map(PathBuf::from))
+        .unwrap_or_else(|| default_config_dir.join("config.toml"));
+    let (file, config_path) = if candidate.is_file() {
+        let text = std::fs::read_to_string(&candidate)
+            .map_err(|e| format!("failed to read config {}: {e}", candidate.display()))?;
+        (parse_file_config(&text)?, Some(candidate))
+    } else if explicit_config.is_some() || env_value(env, "CRC_CONFIG_PATH").is_some() {
+        return Err(format!("config file not found: {}", candidate.display()));
+    } else {
+        (FileConfig::default(), None)
+    };
+
+    let mut effective = resolve_config(file, env)?;
+    effective.config_path = config_path;
+    Ok(effective)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |key| map.get(key).cloned()
+    }
+
+    #[test]
+    fn os_directories_follow_platform_conventions() {
+        let env = env_from(&[
+            ("APPDATA", r"C:\Users\demo\AppData\Roaming"),
+            ("LOCALAPPDATA", r"C:\Users\demo\AppData\Local"),
+        ]);
+        let (config, data, logs) = default_dirs(&env);
+        assert!(config.ends_with("claude-remote-control"));
+        assert!(config.starts_with(r"C:\Users\demo\AppData\Roaming"));
+        assert!(data.ends_with(r"claude-remote-control\data"));
+        assert!(logs.ends_with(r"claude-remote-control\logs"));
+
+        let xdg = env_from(&[("HOME", "/home/demo")]);
+        let (config, data, logs) = default_dirs(&xdg);
+        assert!(config.ends_with("claude-remote-control"));
+        assert!(config.to_string_lossy().contains(".config"));
+        assert!(data.to_string_lossy().contains(".local"));
+        assert!(data.to_string_lossy().contains("claude-remote-control"));
+        assert!(logs.ends_with("logs"));
+        assert!(logs.to_string_lossy().contains("claude-remote-control"));
+    }
+
+    #[test]
+    fn file_config_parses_and_merges_with_env_precedence() {
+        let file = parse_file_config(
+            r#"
+bind_local = "127.0.0.1:9000"
+bind_remote = "203.0.113.10:9000"
+data_dir = "custom-data"
+log_level = "debug"
+interaction_ttl_ms = 30000
+pairing_rate_limit_attempts = 4
+"#,
+        )
+        .unwrap();
+        assert_eq!(file.interaction_ttl_ms, Some(30000));
+
+        let env = env_from(&[
+            ("LOCALAPPDATA", r"C:\Users\demo\AppData\Local"),
+            ("CRC_BIND_LOCAL", "127.0.0.1:9999"),
+            ("CRC_INTERACTION_TTL_MS", "45000"),
+        ]);
+        let effective = resolve_config(file, &env).unwrap();
+        assert_eq!(effective.bind_local, "127.0.0.1:9999");
+        assert_eq!(effective.bind_remote.as_deref(), Some("203.0.113.10:9000"));
+        assert_eq!(effective.config.interaction_ttl_ms, 45000);
+        assert_eq!(effective.config.pairing_rate_limit_attempts, 4);
+        assert_eq!(effective.log_level, "debug");
+        assert_eq!(effective.data_dir, PathBuf::from("custom-data"));
+        assert_eq!(
+            effective.database_path,
+            PathBuf::from("custom-data").join("claude-remote-control.sqlite3")
+        );
+    }
+
+    #[test]
+    fn shipped_config_templates_parse() {
+        parse_file_config(include_str!("../../../config/default.toml")).unwrap();
+        parse_file_config(include_str!("../../../config/example.toml")).unwrap();
+    }
+
+    #[test]
+    fn database_path_override_and_validation() {
+        let env = env_from(&[
+            ("LOCALAPPDATA", r"C:\Users\demo\AppData\Local"),
+            ("CRC_DATABASE_PATH", "state/test.sqlite3"),
+        ]);
+        let effective = resolve_config(FileConfig::default(), &env).unwrap();
+        assert!(effective.database_path.starts_with(
+            PathBuf::from(r"C:\Users\demo\AppData\Local")
+                .join("claude-remote-control")
+                .join("data")
+        ));
+        assert!(effective.database_path.ends_with("state/test.sqlite3"));
+
+        let bad = env_from(&[("CRC_PAIRING_TTL_MS", "not-a-number")]);
+        assert!(resolve_config(FileConfig::default(), &bad).is_err());
+        assert!(parse_file_config("unknown_field = 1").is_err());
+    }
+}

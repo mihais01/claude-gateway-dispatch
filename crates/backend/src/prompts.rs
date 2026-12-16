@@ -167,6 +167,25 @@ pub(crate) async fn submit_prompt(
         prompts.insert(record.id.clone(), record.clone());
         record
     };
+    if let Err(error) = state.save_prompt(&record).await {
+        tracing::error!(error = %error, prompt_id = %record.id, "failed to persist queued prompt");
+        state.prompts.write().await.remove(&record.id);
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "persistence_failed",
+            "failed to persist prompt",
+        );
+    }
+    state
+        .audit(
+            "prompt.queued",
+            None,
+            Some(&session_id),
+            None,
+            Some(&record.id),
+            Some(json!({ "client_request_id": client_request_id })),
+        )
+        .await;
 
     let _ = state
         .emit(
@@ -230,6 +249,9 @@ async fn run_prompt_submission(state: Arc<AppState>, prompt_id: String) {
         record.updated_at = now_ms();
         record.clone()
     };
+    if let Err(error) = state.save_prompt(&sending).await {
+        tracing::error!(error = %error, prompt_id = %sending.id, "failed to persist sending prompt");
+    }
     emit_prompt_event(
         &state,
         &sending,
@@ -287,6 +309,19 @@ async fn run_prompt_submission(state: Arc<AppState>, prompt_id: String) {
                 }
             };
             if let Some(record) = transitioned {
+                if let Err(error) = state.save_prompt(&record).await {
+                    tracing::error!(error = %error, prompt_id = %record.id, "failed to persist submitted prompt");
+                }
+                state
+                    .audit(
+                        "prompt.submitted",
+                        None,
+                        Some(&record.session_id),
+                        None,
+                        Some(&record.id),
+                        None,
+                    )
+                    .await;
                 emit_prompt_event(
                     &state,
                     &record,
@@ -320,6 +355,19 @@ async fn fail_prompt(state: &Arc<AppState>, prompt_id: &str, error: &str) {
         record.error = Some(truncate_error(error));
         record.clone()
     };
+    if let Err(persist_error) = state.save_prompt(&record).await {
+        tracing::error!(error = %persist_error, prompt_id = %record.id, "failed to persist failed prompt");
+    }
+    state
+        .audit(
+            "prompt.failed",
+            None,
+            Some(&record.session_id),
+            None,
+            Some(&record.id),
+            record.error.as_ref().map(|e| json!({ "error": e })),
+        )
+        .await;
     emit_prompt_event(
         state,
         &record,
@@ -348,6 +396,19 @@ async fn mark_uncertain(
         record.detail = detail;
         record.clone()
     };
+    if let Err(persist_error) = state.save_prompt(&record).await {
+        tracing::error!(error = %persist_error, prompt_id = %record.id, "failed to persist uncertain prompt");
+    }
+    state
+        .audit(
+            "prompt.delivery_uncertain",
+            None,
+            Some(&record.session_id),
+            None,
+            Some(&record.id),
+            record.detail.as_ref().map(|d| json!({ "detail": d })),
+        )
+        .await;
     emit_prompt_event(
         state,
         &record,
@@ -374,6 +435,19 @@ fn spawn_confirmation_timeout(state: Arc<AppState>, prompt_id: String) {
             record.detail = Some("no confirmation from Claude Code before timeout".to_string());
             record.clone()
         };
+        if let Err(error) = state.save_prompt(&record).await {
+            tracing::error!(error = %error, prompt_id = %record.id, "failed to persist timed-out prompt");
+        }
+        state
+            .audit(
+                "prompt.delivery_uncertain",
+                None,
+                Some(&record.session_id),
+                None,
+                Some(&record.id),
+                Some(json!({ "reason": "confirmation_timeout" })),
+            )
+            .await;
         emit_prompt_event(
             &state,
             &record,

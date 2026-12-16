@@ -1,0 +1,24 @@
+# Example configuration for a workstation using Tailscale.
+# Replace placeholder values with your environment-specific values locally.
+# Do not commit a filled-in copy of this file.
+
+bind_local = "127.0.0.1:8787"
+bind_remote = "100.x.y.z:8787"        # workstation Tailscale address; never a public interface
+
+# Leave unset to use %LOCALAPPDATA%\claude-remote-control\{data,logs} on Windows.
+# data_dir = "<DATA_DIR>"
+# log_dir = "<LOG_DIR>"
+# database_path = "<DATA_DIR>/claude-remote-control.sqlite3"
+# uia_command = "<path to crc-uia.exe>"
+
+log_level = "info"
+
+interaction_ttl_ms = 120000
+pairing_ttl_ms = 300000
+prompt_confirm_timeout_ms = 15000
+automation_submit_timeout_ms = 20000
+event_retention_days = 30
+
+pairing_rate_limit_attempts = 10
+pairing_rate_limit_window_ms = 300000
+pairing_global_rate_limit_attempts = 100

@@ -1,0 +1,25 @@
+# Reference defaults for claude-remote-control backend.
+# These mirror the compiled-in defaults; copy to the OS config directory
+# (Windows: %APPDATA%\claude-remote-control\config.toml) only if you need overrides.
+# Never put secrets, tokens, or real private addresses in a committed file.
+
+bind_local = "127.0.0.1:8787"
+# bind_remote = ""                  # optional private interface, e.g. Tailscale address:8787
+
+# Optional path overrides; defaults use OS conventions.
+# data_dir = ""
+# log_dir = ""
+# database_path = ""
+# uia_command = ""
+
+log_level = "info"
+
+interaction_ttl_ms = 120000
+pairing_ttl_ms = 300000
+prompt_confirm_timeout_ms = 15000
+automation_submit_timeout_ms = 20000
+event_retention_days = 30
+
+pairing_rate_limit_attempts = 10
+pairing_rate_limit_window_ms = 300000
+pairing_global_rate_limit_attempts = 100

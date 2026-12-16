@@ -12,7 +12,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::net::SocketAddr;
+use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -129,20 +130,109 @@ pub(crate) async fn require_auth(
     };
     let token_hash = hash_token(&token);
     let now = now_ms();
-    let device = {
+    let (device, maybe_persist) = {
         let mut devices = state.devices.write().await;
         let Some(record) = devices.values_mut().find(|d| d.token_hash == token_hash) else {
             return unauthorized();
         };
+        let should_persist = now.saturating_sub(record.last_seen_at) >= 30_000;
         record.last_seen_at = now;
-        AuthDevice {
-            id: record.id.clone(),
-            name: record.name.clone(),
-            local: false,
-        }
+        (
+            AuthDevice {
+                id: record.id.clone(),
+                name: record.name.clone(),
+                local: false,
+            },
+            should_persist.then(|| record.clone()),
+        )
     };
+    if let Some(record) = maybe_persist {
+        if let Err(error) = state.save_device(&record).await {
+            tracing::warn!(error = %error, device_id = %record.id, "failed to persist device last_seen");
+        }
+    }
     req.extensions_mut().insert(device);
     next.run(req).await
+}
+
+fn prune_failure_window(queue: &mut VecDeque<u64>, now: u64, window_ms: u64) {
+    while let Some(front) = queue.front() {
+        if now.saturating_sub(*front) > window_ms {
+            queue.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+async fn pair_rate_limit_retry_after(state: &Arc<AppState>, ip: IpAddr) -> Option<u64> {
+    let now = now_ms();
+    let window_ms = state.config.pairing_rate_limit_window_ms;
+    let attempt_limit = state.config.pairing_rate_limit_attempts;
+    let global_limit = state.config.pairing_global_rate_limit_attempts;
+    if window_ms == 0 || attempt_limit == 0 {
+        return None;
+    }
+    let mut retry_after_ms = 0u64;
+    {
+        let mut failures = state.pair_failures.lock().await;
+        if let Some(queue) = failures.get_mut(&ip) {
+            prune_failure_window(queue, now, window_ms);
+            if queue.len() >= attempt_limit as usize {
+                if let Some(oldest) = queue.front() {
+                    retry_after_ms =
+                        retry_after_ms.max(window_ms.saturating_sub(now.saturating_sub(*oldest)));
+                }
+            }
+        }
+    }
+    if global_limit > 0 {
+        let mut global = state.pair_global_failures.lock().await;
+        prune_failure_window(&mut global, now, window_ms);
+        if global.len() >= global_limit as usize {
+            if let Some(oldest) = global.front() {
+                retry_after_ms =
+                    retry_after_ms.max(window_ms.saturating_sub(now.saturating_sub(*oldest)));
+            }
+        }
+    }
+    if retry_after_ms == 0 {
+        None
+    } else {
+        Some(retry_after_ms.div_ceil(1000).max(1))
+    }
+}
+
+async fn record_pair_failure(state: &Arc<AppState>, ip: IpAddr) {
+    let now = now_ms();
+    let window_ms = state.config.pairing_rate_limit_window_ms;
+    {
+        let mut failures = state.pair_failures.lock().await;
+        let queue = failures.entry(ip).or_default();
+        prune_failure_window(queue, now, window_ms);
+        queue.push_back(now);
+    }
+    {
+        let mut global = state.pair_global_failures.lock().await;
+        prune_failure_window(&mut global, now, window_ms);
+        global.push_back(now);
+    }
+    tracing::warn!(%ip, "pairing attempt failed");
+}
+
+async fn clear_pair_failures(state: &Arc<AppState>, ip: IpAddr) {
+    state.pair_failures.lock().await.remove(&ip);
+}
+
+async fn pair_failure(
+    state: &Arc<AppState>,
+    ip: IpAddr,
+    status: StatusCode,
+    code: &str,
+    message: &str,
+) -> Response {
+    record_pair_failure(state, ip).await;
+    error_response(status, code, message)
 }
 
 pub(crate) async fn auth_status(Extension(device): Extension<AuthDevice>) -> Json<Value> {
@@ -181,12 +271,39 @@ pub(crate) async fn create_pairing_challenge(
     let display_code = loop {
         let candidate = random_code();
         let key = normalize_code(&candidate);
-        if let std::collections::hash_map::Entry::Vacant(slot) = pairing.entry(key) {
-            slot.insert(PairingChallenge {
+        if let std::collections::hash_map::Entry::Vacant(slot) = pairing.entry(key.clone()) {
+            let challenge = PairingChallenge {
                 code: candidate.clone(),
                 created_at: now,
                 expires_at,
-            });
+            };
+            slot.insert(challenge.clone());
+            let persist_result = {
+                drop(pairing);
+                let result = state.save_pairing(&key, &challenge).await;
+                if let Some(store) = &state.store {
+                    let _ = store.delete_expired_pairing(now).await;
+                }
+                result
+            };
+            if let Err(error) = persist_result {
+                tracing::error!(error = %error, "failed to persist pairing challenge");
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "persistence_failed",
+                    "failed to store pairing challenge",
+                );
+            }
+            state
+                .audit(
+                    "pairing.challenge_created",
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(json!({ "expires_at": expires_at })),
+                )
+                .await;
             break candidate;
         }
     };
@@ -206,49 +323,104 @@ pub(crate) struct PairCompleteBody {
 
 pub(crate) async fn pair_complete(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(body): Json<PairCompleteBody>,
 ) -> Response {
+    let ip = addr.ip();
+    if let Some(retry_after) = pair_rate_limit_retry_after(&state, ip).await {
+        state
+            .audit(
+                "pairing.rate_limited",
+                None,
+                None,
+                None,
+                None,
+                Some(json!({ "retry_after_secs": retry_after })),
+            )
+            .await;
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, retry_after.to_string())],
+            Json(json!({
+                "error": "rate_limited",
+                "message": "too many failed pairing attempts; try again later",
+                "retry_after_secs": retry_after,
+            })),
+        )
+            .into_response();
+    }
     let device_name = body.device_name.trim();
     if device_name.is_empty()
         || device_name.chars().count() > MAX_DEVICE_NAME_CHARS
         || device_name.chars().any(char::is_control)
     {
-        return error_response(
+        return pair_failure(
+            &state,
+            ip,
             StatusCode::BAD_REQUEST,
             "invalid_device_name",
             "device_name must be 1-64 printable characters",
-        );
+        )
+        .await;
     }
     let key = normalize_code(&body.code);
     if key.len() != 8 {
-        return error_response(
+        return pair_failure(
+            &state,
+            ip,
             StatusCode::BAD_REQUEST,
             "invalid_or_expired_code",
             "pairing code is invalid or expired",
-        );
+        )
+        .await;
     }
     let now = now_ms();
     let challenge = {
         let mut pairing = state.pairing.write().await;
         let Some(challenge) = pairing.remove(&key) else {
-            return error_response(
+            drop(pairing);
+            return pair_failure(
+                &state,
+                ip,
                 StatusCode::BAD_REQUEST,
                 "invalid_or_expired_code",
                 "pairing code is invalid or expired",
-            );
+            )
+            .await;
         };
         challenge
     };
     if challenge.expires_at <= now {
-        return error_response(
+        return pair_failure(
+            &state,
+            ip,
             StatusCode::BAD_REQUEST,
             "invalid_or_expired_code",
             "pairing code is invalid or expired",
-        );
+        )
+        .await;
+    }
+    if let Err(error) = state.delete_pairing(&key).await {
+        tracing::error!(error = %error, "failed to delete consumed pairing challenge");
     }
 
     let token = new_token();
     let device_id = Uuid::new_v4().to_string();
+    let device_record = DeviceRecord {
+        id: device_id.clone(),
+        name: device_name.to_string(),
+        created_at: now,
+        last_seen_at: now,
+        token_hash: hash_token(&token),
+    };
+    if let Err(error) = state.save_device(&device_record).await {
+        tracing::error!(error = %error, device_id = %device_id, "failed to persist paired device");
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "persistence_failed",
+            "failed to register paired device",
+        );
+    }
     {
         let mut devices = state.devices.write().await;
         if devices.len() >= MAX_ACTIVE_DEVICES {
@@ -258,20 +430,27 @@ pub(crate) async fn pair_complete(
                 .map(|d| d.id.clone())
             {
                 devices.remove(&oldest);
+                let _ = state.delete_device(&oldest).await;
                 let _ = state.revocations.send(oldest);
             }
         }
-        devices.insert(
-            device_id.clone(),
-            DeviceRecord {
+        devices.insert(device_id.clone(), device_record);
+    }
+    clear_pair_failures(&state, ip).await;
+    state
+        .audit(
+            "device.paired",
+            Some(&AuthDevice {
                 id: device_id.clone(),
                 name: device_name.to_string(),
-                created_at: now,
-                last_seen_at: now,
-                token_hash: hash_token(&token),
-            },
-        );
-    }
+                local: false,
+            }),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
 
     let cookie =
         format!("{DEVICE_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000");

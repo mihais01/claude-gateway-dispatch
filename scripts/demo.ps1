@@ -83,8 +83,15 @@ if (-not $LoopbackOnly) {
 }
 
 $pidFile = Join-Path $demoDir 'backend.pid'
+$dataDir = Join-Path $demoDir 'data'
+$logDir = Join-Path $demoDir 'logs'
 
 if (-not (Test-Health)) {
+    # Keep demo persistence isolated from the user's real application data.
+    Remove-Item -Recurse -Force $dataDir -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $logDir -ErrorAction SilentlyContinue
+    $env:CRC_DATA_DIR = $dataDir
+    $env:CRC_LOG_DIR = $logDir
     $env:CRC_BIND_LOCAL = "127.0.0.1:$Port"
     if ($tsIp) { $env:CRC_BIND_REMOTE = "${tsIp}:$Port" }
     else { Remove-Item Env:CRC_BIND_REMOTE -ErrorAction SilentlyContinue }

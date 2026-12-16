@@ -26,12 +26,13 @@ impl CommandPromptSubmitter {
         Self { command, timeout }
     }
 
-    /// Uses `CRC_UIA_COMMAND` when set, otherwise a sibling `crc-uia` binary.
-    pub fn from_env(config: &Config) -> Arc<dyn PromptSubmitter> {
-        let from_env = std::env::var_os("CRC_UIA_COMMAND")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty());
-        let command = from_env.or_else(|| {
+    /// Uses an explicitly configured command, otherwise a sibling `crc-uia` binary.
+    pub fn resolve(explicit: Option<&str>, timeout: Duration) -> Arc<dyn PromptSubmitter> {
+        let explicit = explicit
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let command = explicit.or_else(|| {
             let exe = std::env::current_exe().ok()?;
             let dir = exe.parent()?;
             for name in ["crc-uia.exe", "crc-uia"] {
@@ -43,12 +44,18 @@ impl CommandPromptSubmitter {
             None
         });
         match command {
-            Some(command) => Arc::new(Self {
-                command,
-                timeout: Duration::from_millis(config.automation_submit_timeout_ms),
-            }),
+            Some(command) => Arc::new(Self { command, timeout }),
             None => Arc::new(UnavailablePromptSubmitter),
         }
+    }
+
+    /// Uses `CRC_UIA_COMMAND` when set, otherwise a sibling `crc-uia` binary.
+    pub fn from_env(config: &Config) -> Arc<dyn PromptSubmitter> {
+        let explicit = std::env::var("CRC_UIA_COMMAND").ok();
+        Self::resolve(
+            explicit.as_deref(),
+            Duration::from_millis(config.automation_submit_timeout_ms),
+        )
     }
 }
 

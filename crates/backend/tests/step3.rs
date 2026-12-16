@@ -26,6 +26,7 @@ fn default_config() -> Config {
         pairing_ttl_ms: 5000,
         prompt_confirm_timeout_ms: 1000,
         automation_submit_timeout_ms: 5000,
+        ..Config::default()
     }
 }
 

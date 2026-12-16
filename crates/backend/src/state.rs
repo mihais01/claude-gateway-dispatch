@@ -1,17 +1,24 @@
-//! Application state, configuration, and shared helpers.
+//! Application state, configuration, persistence integration, and shared helpers.
 
+use crate::auth::AuthDevice;
 use crate::model::*;
 use crate::prompts::{PromptSubmitter, UnavailablePromptSubmitter};
+use crate::store::SqliteStore;
 use serde_json::Value;
-use std::{
-    collections::{HashMap, VecDeque},
-    path::Path as FsPath,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
+use std::path::Path as FsPath;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, watch, Mutex, RwLock};
 
 pub(crate) const MAX_EVENTS: usize = 500;
+pub(crate) const MAX_AUDIT_RING: usize = 1000;
+const DEDUPE_TTL_MS: u64 = 10 * 60 * 1000;
+const MAX_DEDUPE_ENTRIES: usize = 4000;
+pub(crate) const MAX_AUDIT_RETURN: i64 = 500;
+pub(crate) const MAX_RESUME_EVENTS: i64 = 10_000;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -19,6 +26,10 @@ pub struct Config {
     pub pairing_ttl_ms: u64,
     pub prompt_confirm_timeout_ms: u64,
     pub automation_submit_timeout_ms: u64,
+    pub event_retention_days: u64,
+    pub pairing_rate_limit_attempts: u32,
+    pub pairing_rate_limit_window_ms: u64,
+    pub pairing_global_rate_limit_attempts: u32,
 }
 
 impl Default for Config {
@@ -28,6 +39,10 @@ impl Default for Config {
             pairing_ttl_ms: 300_000,
             prompt_confirm_timeout_ms: 15_000,
             automation_submit_timeout_ms: 20_000,
+            event_retention_days: 30,
+            pairing_rate_limit_attempts: 10,
+            pairing_rate_limit_window_ms: 300_000,
+            pairing_global_rate_limit_attempts: 100,
         }
     }
 }
@@ -82,6 +97,13 @@ pub struct AppState {
     pub(crate) prompts: RwLock<HashMap<String, PromptRecord>>,
     pub(crate) revocations: broadcast::Sender<String>,
     pub(crate) submitter: Arc<dyn PromptSubmitter>,
+    pub(crate) store: Option<Arc<SqliteStore>>,
+    pub(crate) hook_dedupe: RwLock<HashMap<String, (u64, u64)>>,
+    pub(crate) pair_failures: Mutex<HashMap<IpAddr, VecDeque<u64>>>,
+    pub(crate) pair_global_failures: Mutex<VecDeque<u64>>,
+    pub(crate) audit: RwLock<VecDeque<AuditEntry>>,
+    pub(crate) next_audit_id: AtomicI64,
+    pub(crate) started_at_ms: u64,
 }
 
 pub fn new_state() -> (Arc<AppState>, broadcast::Receiver<Event>) {
@@ -110,13 +132,282 @@ pub fn new_state_with(
             prompts: RwLock::new(HashMap::new()),
             revocations,
             submitter,
+            store: None,
+            hook_dedupe: RwLock::new(HashMap::new()),
+            pair_failures: Mutex::new(HashMap::new()),
+            pair_global_failures: Mutex::new(VecDeque::new()),
+            audit: RwLock::new(VecDeque::new()),
+            next_audit_id: AtomicI64::new(1),
+            started_at_ms: now_ms(),
         }),
         rx,
     )
 }
 
+/// Opens (or creates) a SQLite database, runs migrations, rehydrates runtime
+/// state, and applies crash-recovery rules:
+/// - pending interactions become EXPIRED (their blocked hook connection is gone);
+/// - non-terminal prompts become DELIVERY_UNCERTAIN (never auto-resend);
+/// - active sessions become DISCONNECTED until new hook activity arrives.
+pub async fn open_persistent_state(
+    config: Config,
+    submitter: Arc<dyn PromptSubmitter>,
+    database_path: &FsPath,
+) -> Result<(Arc<AppState>, broadcast::Receiver<Event>), String> {
+    let store = SqliteStore::connect(database_path).await?;
+    let now = now_ms();
+    if config.event_retention_days > 0 {
+        let cutoff = now.saturating_sub(config.event_retention_days * 86_400_000);
+        if let Err(error) = store.prune_events(cutoff).await {
+            tracing::warn!(error = %error, "event retention prune failed");
+        }
+    }
+    if let Err(error) = store.prune_dedupe(now.saturating_sub(DEDUPE_TTL_MS)).await {
+        tracing::warn!(error = %error, "hook dedupe prune failed");
+    }
+    let _ = store.delete_expired_pairing(now).await;
+    let loaded = store.load_all().await?;
+
+    let (tx, rx) = broadcast::channel(256);
+    let (revocations, _rev_rx) = broadcast::channel(64);
+    let sessions: HashMap<String, Session> = loaded
+        .sessions
+        .into_iter()
+        .map(|session| (session.id.clone(), session))
+        .collect();
+    let events: VecDeque<Event> = loaded.events.into_iter().collect();
+    let interactions: HashMap<String, Interaction> = loaded
+        .interactions
+        .into_iter()
+        .map(|interaction| (interaction.id.clone(), interaction))
+        .collect();
+    let prompts: HashMap<String, PromptRecord> = loaded
+        .prompts
+        .into_iter()
+        .map(|prompt| (prompt.id.clone(), prompt))
+        .collect();
+    let devices: HashMap<String, DeviceRecord> = loaded
+        .devices
+        .into_iter()
+        .map(|device| (device.id.clone(), device))
+        .collect();
+    let pairing: HashMap<String, PairingChallenge> = loaded
+        .pairing
+        .into_iter()
+        .filter(|challenge| challenge.expires_at > now)
+        .map(|challenge| {
+            let key: String = challenge
+                .code
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_uppercase();
+            (key, challenge)
+        })
+        .collect();
+
+    let state = Arc::new(AppState {
+        inner: RwLock::new(Inner {
+            sessions,
+            events,
+            seq: loaded.max_seq,
+        }),
+        tx,
+        config,
+        interactions: RwLock::new(interactions),
+        waiters: Mutex::new(HashMap::new()),
+        devices: RwLock::new(devices),
+        pairing: RwLock::new(pairing),
+        prompts: RwLock::new(prompts),
+        revocations,
+        submitter,
+        store: Some(store),
+        hook_dedupe: RwLock::new(HashMap::new()),
+        pair_failures: Mutex::new(HashMap::new()),
+        pair_global_failures: Mutex::new(VecDeque::new()),
+        audit: RwLock::new(loaded.audit.into()),
+        next_audit_id: AtomicI64::new(loaded.audit_max_id + 1),
+        started_at_ms: now,
+    });
+
+    recover_persisted_state(&state).await;
+    Ok((state, rx))
+}
+
+async fn recover_persisted_state(state: &Arc<AppState>) {
+    let now = now_ms();
+
+    // Pending interactions cannot be resolved by their original waiting hook after restart.
+    let pending_interactions: Vec<Interaction> = {
+        let mut map = state.interactions.write().await;
+        let mut updated = Vec::new();
+        for interaction in map.values_mut() {
+            if interaction.status == InteractionStatus::Pending {
+                interaction.status = InteractionStatus::Expired;
+                interaction.resolved_at = Some(now);
+                updated.push(interaction.clone());
+            }
+        }
+        updated
+    };
+    for interaction in pending_interactions {
+        if let Err(error) = state.save_interaction(&interaction).await {
+            tracing::error!(error = %error, interaction_id = %interaction.id, "recovery: failed to persist expired interaction");
+        }
+        clear_session_pending_on_recovery(state, &interaction.session_id, &interaction.id).await;
+        state
+            .audit(
+                "interaction.expired_on_recovery",
+                None,
+                Some(&interaction.session_id),
+                Some(&interaction.id),
+                None,
+                Some(serde_json::json!({ "reason": "backend_restart" })),
+            )
+            .await;
+        let _ = state
+            .emit(
+                &interaction.session_id,
+                "InteractionExpired",
+                "Permission request expired after backend restart".to_string(),
+                Some(serde_json::json!({
+                    "interaction_id": interaction.id,
+                    "kind": interaction.kind,
+                    "tool": interaction.tool_name,
+                    "reason": "backend_restart",
+                })),
+            )
+            .await;
+    }
+
+    // In-flight prompts became unconfirmable when the backend stopped.
+    let unsettled_prompts: Vec<PromptRecord> = {
+        let mut map = state.prompts.write().await;
+        let mut updated = Vec::new();
+        for prompt in map.values_mut() {
+            if !prompt.status.is_terminal() {
+                prompt.status = PromptStatus::DeliveryUncertain;
+                prompt.updated_at = now;
+                prompt.detail = Some("backend restarted before delivery was confirmed".to_string());
+                updated.push(prompt.clone());
+            }
+        }
+        updated
+    };
+    for prompt in unsettled_prompts {
+        if let Err(error) = state.save_prompt(&prompt).await {
+            tracing::error!(error = %error, prompt_id = %prompt.id, "recovery: failed to persist uncertain prompt");
+        }
+        state
+            .audit(
+                "prompt.delivery_uncertain_on_recovery",
+                None,
+                Some(&prompt.session_id),
+                None,
+                Some(&prompt.id),
+                Some(serde_json::json!({ "reason": "backend_restart" })),
+            )
+            .await;
+        let _ = state
+            .emit(
+                &prompt.session_id,
+                "PromptDeliveryUncertain",
+                format!(
+                    "Delivery unconfirmed after backend restart: {}",
+                    preview(&prompt.prompt, 100)
+                ),
+                Some(serde_json::json!({
+                    "prompt_id": prompt.id,
+                    "status": "DELIVERY_UNCERTAIN",
+                    "reason": "backend_restart",
+                })),
+            )
+            .await;
+    }
+
+    // Active sessions become DISCONNECTED until a new hook event arrives.
+    let active_sessions: Vec<String> = {
+        let inner = state.inner.read().await;
+        inner
+            .sessions
+            .values()
+            .filter(|session| {
+                matches!(
+                    session.state,
+                    SessionState::Starting
+                        | SessionState::Running
+                        | SessionState::WaitingForPermission
+                        | SessionState::WaitingForUserInput
+                        | SessionState::WaitingForPlanApproval
+                )
+            })
+            .map(|session| session.id.clone())
+            .collect()
+    };
+    for session_id in active_sessions {
+        let session_snapshot = {
+            let mut inner = state.inner.write().await;
+            match inner.sessions.get_mut(&session_id) {
+                Some(session) => {
+                    let previous = session.state;
+                    let next = SessionState::Disconnected;
+                    if !previous.can_transition_to(next) {
+                        tracing::warn!(%session_id, ?previous, "recovery transition outside state graph");
+                    }
+                    session.state = next;
+                    session.pending_interaction = None;
+                    Some(session.clone())
+                }
+                None => None,
+            }
+        };
+        if let Some(session) = session_snapshot {
+            if let Err(error) = state.save_session(&session).await {
+                tracing::error!(error = %error, session_id = %session_id, "recovery: failed to persist disconnected session");
+            }
+            state
+                .audit(
+                    "session.disconnected_on_recovery",
+                    None,
+                    Some(&session_id),
+                    None,
+                    None,
+                    Some(serde_json::json!({ "reason": "backend_restart" })),
+                )
+                .await;
+            let _ = state
+                .emit(
+                    &session_id,
+                    "SessionDisconnected",
+                    "Backend restarted; awaiting new hook activity".to_string(),
+                    Some(serde_json::json!({ "reason": "backend_restart" })),
+                )
+                .await;
+        }
+    }
+
+    tracing::info!("persistent state recovered");
+}
+
+async fn clear_session_pending_on_recovery(
+    state: &Arc<AppState>,
+    session_id: &str,
+    interaction_id: &str,
+) {
+    let mut inner = state.inner.write().await;
+    if let Some(session) = inner.sessions.get_mut(session_id) {
+        if session
+            .pending_interaction
+            .as_ref()
+            .is_some_and(|p| p.id == interaction_id)
+        {
+            session.pending_interaction = None;
+        }
+    }
+}
+
 impl AppState {
-    /// Records an event in the ring buffer and broadcasts it to SSE subscribers.
+    /// Records an event in the ring buffer, persists it, and broadcasts it.
     pub(crate) async fn emit(
         &self,
         session_id: &str,
@@ -142,8 +433,248 @@ impl AppState {
             }
             event
         };
-        let _ = self.tx.send(event.clone());
+        self.publish_event(event.clone()).await;
         event
+    }
+
+    /// Persists an event produced under the inner lock and broadcasts it.
+    pub(crate) async fn publish_event(&self, event: Event) {
+        if let Some(store) = &self.store {
+            if let Err(error) = store.insert_event(&event).await {
+                tracing::error!(error = %error, seq = event.seq, "failed to persist event");
+            }
+        }
+        let _ = self.tx.send(event);
+    }
+
+    pub(crate) async fn save_session(&self, session: &Session) -> Result<(), String> {
+        match &self.store {
+            Some(store) => store.save_session(session).await,
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) async fn save_interaction(&self, interaction: &Interaction) -> Result<(), String> {
+        match &self.store {
+            Some(store) => store.save_interaction(interaction).await,
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) async fn save_prompt(&self, prompt: &PromptRecord) -> Result<(), String> {
+        match &self.store {
+            Some(store) => store.save_prompt(prompt).await,
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) async fn save_device(&self, device: &DeviceRecord) -> Result<(), String> {
+        match &self.store {
+            Some(store) => store.save_device(device).await,
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) async fn delete_device(&self, id: &str) -> Result<(), String> {
+        match &self.store {
+            Some(store) => store.delete_device(id).await,
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) async fn save_pairing(
+        &self,
+        key: &str,
+        challenge: &PairingChallenge,
+    ) -> Result<(), String> {
+        match &self.store {
+            Some(store) => store.save_pairing(key, challenge).await,
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) async fn delete_pairing(&self, key: &str) -> Result<(), String> {
+        match &self.store {
+            Some(store) => store.delete_pairing(key).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Returns events for a resumable cursor, using SQLite when available so
+    /// clients can recover events older than the in-memory ring.
+    pub(crate) async fn events_for_resume(&self, since: Option<u64>) -> Vec<Event> {
+        if let Some(store) = &self.store {
+            let result = match since {
+                Some(seq) => store.events_since(seq, MAX_RESUME_EVENTS).await,
+                None => store.recent_events(50).await,
+            };
+            match result {
+                Ok(events) => return events,
+                Err(error) => {
+                    tracing::error!(error = %error, "failed to load persisted event backlog");
+                }
+            }
+        }
+        let inner = self.inner.read().await;
+        match since {
+            Some(seq) => inner
+                .events
+                .iter()
+                .filter(|event| event.seq > seq)
+                .cloned()
+                .collect(),
+            None => inner
+                .events
+                .iter()
+                .rev()
+                .take(50)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect(),
+        }
+    }
+
+    pub(crate) async fn hook_dedupe_lookup(&self, key: &str) -> Option<u64> {
+        let now = now_ms();
+        let min_seen = now.saturating_sub(DEDUPE_TTL_MS);
+        {
+            let map = self.hook_dedupe.read().await;
+            if let Some((seq, seen_at)) = map.get(key) {
+                if *seen_at >= min_seen {
+                    return Some(*seq);
+                }
+            }
+        }
+        if let Some(store) = &self.store {
+            match store.dedupe_lookup(key, min_seen).await {
+                Ok(Some(seq)) => {
+                    let mut map = self.hook_dedupe.write().await;
+                    map.insert(key.to_string(), (seq, now));
+                    return Some(seq);
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(error = %error, "hook dedupe lookup failed"),
+            }
+        }
+        None
+    }
+
+    pub(crate) async fn hook_dedupe_record(&self, key: &str, seq: u64) {
+        let now = now_ms();
+        {
+            let mut map = self.hook_dedupe.write().await;
+            if map.len() >= MAX_DEDUPE_ENTRIES {
+                let min_seen = now.saturating_sub(DEDUPE_TTL_MS);
+                map.retain(|_, (_, seen_at)| *seen_at >= min_seen);
+            }
+            map.insert(key.to_string(), (seq, now));
+        }
+        if let Some(store) = &self.store {
+            if let Err(error) = store.save_dedupe(key, seq, now).await {
+                tracing::warn!(error = %error, "hook dedupe persist failed");
+            }
+        }
+    }
+
+    pub(crate) async fn audit(
+        &self,
+        action: &str,
+        actor: Option<&AuthDevice>,
+        session_id: Option<&str>,
+        interaction_id: Option<&str>,
+        prompt_id: Option<&str>,
+        detail: Option<Value>,
+    ) {
+        let mut entry = AuditEntry {
+            id: 0,
+            ts_ms: now_ms(),
+            action: action.to_string(),
+            actor_device_id: actor.map(|a| a.id.clone()),
+            actor_device_name: actor.map(|a| a.name.clone()),
+            session_id: session_id.map(str::to_string),
+            interaction_id: interaction_id.map(str::to_string),
+            prompt_id: prompt_id.map(str::to_string),
+            detail,
+        };
+        let mut persisted = false;
+        if let Some(store) = &self.store {
+            match store.insert_audit(&entry).await {
+                Ok(id) => {
+                    entry.id = id;
+                    persisted = true;
+                }
+                Err(error) => {
+                    tracing::error!(error = %error, action, "failed to persist audit entry")
+                }
+            }
+        }
+        if !persisted {
+            entry.id = self.next_audit_id.fetch_add(1, Ordering::Relaxed);
+        }
+        {
+            let mut ring = self.audit.write().await;
+            ring.push_back(entry);
+            while ring.len() > MAX_AUDIT_RING {
+                ring.pop_front();
+            }
+        }
+        tracing::info!(
+            action,
+            actor = actor.map(|a| a.name.as_str()).unwrap_or("system"),
+            session_id,
+            interaction_id,
+            prompt_id,
+            "audit"
+        );
+    }
+
+    pub(crate) async fn audit_entries(&self, limit: i64) -> Vec<AuditEntry> {
+        let limit = limit.clamp(1, MAX_AUDIT_RETURN);
+        if let Some(store) = &self.store {
+            match store.list_audit(limit).await {
+                Ok(entries) => return entries,
+                Err(error) => tracing::error!(error = %error, "failed to query audit log"),
+            }
+        }
+        let ring = self.audit.read().await;
+        ring.iter().rev().take(limit as usize).cloned().collect()
+    }
+
+    pub(crate) fn uptime_ms(&self) -> u64 {
+        now_ms().saturating_sub(self.started_at_ms)
+    }
+
+    /// Prunes expired events and hook dedupe entries according to retention config.
+    pub async fn prune_expired_data(&self) -> (u64, u64) {
+        let Some(store) = &self.store else {
+            return (0, 0);
+        };
+        let now = now_ms();
+        let mut events_pruned = 0;
+        if self.config.event_retention_days > 0 {
+            let cutoff = now.saturating_sub(self.config.event_retention_days * 86_400_000);
+            match store.prune_events(cutoff).await {
+                Ok(count) => events_pruned = count,
+                Err(error) => tracing::error!(error = %error, "failed to prune old events"),
+            }
+        }
+        let dedupe_pruned = match store.prune_dedupe(now.saturating_sub(DEDUPE_TTL_MS)).await {
+            Ok(count) => count,
+            Err(error) => {
+                tracing::error!(error = %error, "failed to prune hook dedupe entries");
+                0
+            }
+        };
+        (events_pruned, dedupe_pruned)
+    }
+
+    /// Closes the database pool during graceful shutdown.
+    pub async fn close_store(&self) {
+        if let Some(store) = &self.store {
+            store.close().await;
+        }
     }
 }
 

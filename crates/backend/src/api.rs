@@ -1,11 +1,14 @@
-//! Read APIs, SSE streaming, and router assembly.
+//! Read APIs, SSE/WebSocket streaming, and health.
 
 use crate::auth::AuthDevice;
 use crate::interactions::pending_interactions;
 use crate::model::*;
 use crate::state::*;
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Extension, Path, Query, State,
+    },
     http::{HeaderMap, StatusCode},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -13,9 +16,11 @@ use axum::{
     },
     Json,
 };
+use futures_util::SinkExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{convert::Infallible, sync::Arc, time::Duration};
+use tokio::sync::broadcast;
 use tokio_stream::{
     wrappers::{errors::BroadcastStreamRecvError, BroadcastStream},
     Stream, StreamExt,
@@ -25,13 +30,34 @@ pub(crate) async fn dashboard() -> Html<&'static str> {
     Html(include_str!("dashboard.html"))
 }
 
-pub(crate) async fn health() -> Json<Value> {
-    Json(json!({
-        "status": "ok",
-        "service": "claude-remote-control",
-        "version": env!("CARGO_PKG_VERSION"),
-        "api": "v1",
-    }))
+pub(crate) async fn health(State(state): State<Arc<AppState>>) -> Response {
+    let (database, healthy) = match &state.store {
+        None => ("disabled", true),
+        Some(store) => match store.health_check().await {
+            Ok(()) => ("ok", true),
+            Err(error) => {
+                tracing::error!(error = %error, "database health check failed");
+                ("unavailable", false)
+            }
+        },
+    };
+    let status = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "status": if healthy { "ok" } else { "degraded" },
+            "service": "claude-remote-control",
+            "version": env!("CARGO_PKG_VERSION"),
+            "api": "v1",
+            "database": database,
+            "uptime_ms": state.uptime_ms(),
+        })),
+    )
+        .into_response()
 }
 
 pub(crate) async fn list_sessions(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -61,17 +87,37 @@ pub(crate) struct EventsQuery {
     pub since: Option<u64>,
 }
 
+fn parse_since(query: &EventsQuery, headers: &HeaderMap) -> Option<u64> {
+    let header_since = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    query.since.or(header_since)
+}
+
+async fn build_snapshot(state: &Arc<AppState>, auth: &AuthDevice, since: Option<u64>) -> Value {
+    let pending = pending_interactions(state).await;
+    let backlog = state.events_for_resume(since).await;
+    let inner = state.inner.read().await;
+    let mut sessions: Vec<Session> = inner.sessions.values().cloned().collect();
+    sessions.sort_by_key(|a| std::cmp::Reverse(a.last_activity));
+    json!({
+        "type": "snapshot",
+        "sessions": sessions,
+        "events": backlog,
+        "interactions": pending,
+        "cursor": inner.seq,
+        "auth": { "device_id": auth.id, "device_name": auth.name, "local": auth.local },
+    })
+}
+
 pub(crate) async fn sse_events(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthDevice>,
     Query(query): Query<EventsQuery>,
     headers: HeaderMap,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    let header_since = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
-    let since = query.since.or(header_since);
+    let since = parse_since(&query, &headers);
 
     // Subscribe before snapshotting so events that arrive during the snapshot
     // are not lost; the client deduplicates by sequence number.
@@ -82,34 +128,9 @@ pub(crate) async fn sse_events(
     } else {
         state.devices.read().await.values().any(|d| d.id == auth.id)
     };
-    let pending = pending_interactions(&state).await;
-
-    let (snapshot_json, cursor) = {
-        let inner = state.inner.read().await;
-        let mut sessions: Vec<Session> = inner.sessions.values().cloned().collect();
-        sessions.sort_by_key(|a| std::cmp::Reverse(a.last_activity));
-        let backlog: Vec<Event> = match since {
-            Some(s) => inner.events.iter().filter(|e| e.seq > s).cloned().collect(),
-            None => inner
-                .events
-                .iter()
-                .rev()
-                .take(50)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect(),
-        };
-        let snapshot = json!({
-            "sessions": sessions,
-            "events": backlog,
-            "interactions": pending,
-            "cursor": inner.seq,
-            "auth": { "device_id": auth.id, "device_name": auth.name, "local": auth.local },
-        });
-        (snapshot.to_string(), inner.seq)
-    };
+    let snapshot = build_snapshot(&state, &auth, since).await;
+    let cursor = snapshot["cursor"].as_u64().unwrap_or(0);
+    let snapshot_json = snapshot.to_string();
 
     // All three streams yield Result<Option<SseEvent>, Infallible>:
     // Some(event) is forwarded, None terminates the stream (device revoked).
@@ -168,6 +189,125 @@ pub(crate) async fn sse_events(
             .interval(Duration::from_secs(15))
             .text("keep-alive"),
     )
+}
+
+pub(crate) async fn ws_events(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthDevice>,
+    Query(query): Query<EventsQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let since = parse_since(&query, &headers);
+    ws.on_upgrade(move |socket| handle_ws(socket, state, auth, since))
+}
+
+type WsSender = futures_util::stream::SplitSink<WebSocket, Message>;
+
+async fn send_json(sender: &mut WsSender, value: &Value) -> Result<(), ()> {
+    let text = serde_json::to_string(value).map_err(|_| ())?;
+    sender
+        .send(Message::Text(text.into()))
+        .await
+        .map_err(|_| ())
+}
+
+async fn handle_ws(socket: WebSocket, state: Arc<AppState>, auth: AuthDevice, since: Option<u64>) {
+    let (mut sender, mut receiver) = futures_util::StreamExt::split(socket);
+    let mut rx = state.tx.subscribe();
+    let mut rev_rx = state.revocations.subscribe();
+    let device_valid = if auth.local {
+        true
+    } else {
+        state.devices.read().await.values().any(|d| d.id == auth.id)
+    };
+    if !device_valid {
+        let _ = send_json(&mut sender, &json!({ "type": "revoked" })).await;
+        let _ = sender.close().await;
+        return;
+    }
+
+    let snapshot = build_snapshot(&state, &auth, since).await;
+    let mut cursor = snapshot["cursor"].as_u64().unwrap_or(0);
+    if send_json(&mut sender, &snapshot).await.is_err() {
+        return;
+    }
+
+    let mut interval = tokio::time::interval(Duration::from_secs(15));
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Ok(ev) => {
+                    if ev.seq > cursor {
+                        cursor = ev.seq;
+                        if send_json(&mut sender, &json!({ "type": "event", "event": ev })).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let snapshot = build_snapshot(&state, &auth, Some(cursor)).await;
+                    cursor = snapshot["cursor"].as_u64().unwrap_or(cursor);
+                    if send_json(&mut sender, &snapshot).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            rev = rev_rx.recv() => {
+                if !auth.local {
+                    match rev {
+                        Ok(id) if id == auth.id => {
+                            let _ = send_json(&mut sender, &json!({ "type": "revoked" })).await;
+                            let _ = sender.close().await;
+                            break;
+                        }
+                        Err(_) => {
+                            // Fail closed if revocation notifications lag.
+                            let _ = sender.close().await;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            msg = futures_util::StreamExt::next(&mut receiver) => match msg {
+                Some(Ok(Message::Text(text))) => {
+                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                        if value.get("type").and_then(Value::as_str) == Some("ping") {
+                            let _ = send_json(&mut sender, &json!({ "type": "pong" })).await;
+                        }
+                    }
+                }
+                Some(Ok(Message::Ping(payload))) => {
+                    let _ = sender.send(Message::Pong(payload)).await;
+                }
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Ok(_)) => {}
+                Some(Err(_)) => break,
+            },
+            _ = interval.tick() => {
+                if send_json(&mut sender, &json!({ "type": "ping" })).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct AuditQuery {
+    pub limit: Option<i64>,
+}
+
+pub(crate) async fn list_audit(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AuditQuery>,
+) -> Json<Value> {
+    let limit = query.limit.unwrap_or(100);
+    let audit = state.audit_entries(limit).await;
+    Json(json!({ "audit": audit }))
 }
 
 // Keep handlers reachable for the router module.
