@@ -52,6 +52,9 @@ Other deployments will have different versions. Version-aware behavior and compa
 | Pairing rate limiting | VERIFIED | Per-IP and global failed-attempt limits return 429 with `Retry-After`; different IPs remain allowed; audit records `pairing.rate_limited`. |
 | Hook idempotency dedupe | VERIFIED | Duplicate payloads with `prompt_id`/`tool_use_id` are ignored (including after restart); events without strong identifiers are never deduped. |
 | OpenAPI contract | VERIFIED | `docs/openapi.yaml` parsed and checked against the implemented operation list, security schemes, path parameters, and schemas by `openapi_contract.rs`. |
+| Flutter Android app static analysis and tests | VERIFIED | Flutter 3.47.4: `flutter analyze` clean; 32 tests pass covering models/URL/high-risk detection, API client/error mapping, controller pairing/reconnect/revocation/dedupe/prompts/drafts/multi-workstation, widget flows (pairing, dashboard, permissions, questions, session retries, settings, offline banner), and syntax highlighting. Uses fake HTTP/realtime/storage only. |
+| Android release build and signing | VERIFIED_WITH_LIMITATIONS | Release APK built with local keystore outside repo (`mobile/build/app/outputs/flutter-apk/app-release.apk`, 53.9 MB, v0.1.0, minSdk 24); `apksigner` verified APK Signature Scheme v2. Live on-device install/launch/pairing not tested because no authorized Android device was attached during build. |
+| Android app against real backend/phone over Tailscale | NOT_TESTED | Requires physical installation/pairing; automated tests use fake backend. `scripts/build-android.ps1 -Install` supports ADB installation when a device is connected. |
 
 ## Step 3 empirical evidence (sanitized)
 
@@ -87,7 +90,13 @@ Other deployments will have different versions. Version-aware behavior and compa
 - Durable resume: 505 Notification hook events persisted; WebSocket `?since=0` and SSE `?since=0` snapshots both returned 505 backlog events (exceeding the 500-event in-memory ring).
 - Live demo smoke with persistent backend (`scripts/demo.ps1 -AutoDecision approve`): DB and log files written under isolated `%TEMP%\crc-demo`; `/api/v1/health` reported `"database":"ok"`; real permission session approved via authenticated remote API.
 
-## Open questions for Step 5+
+## Step 5 verification notes (sanitized)
+
+- `flutter analyze`: No issues found.
+- `flutter test`: 32 tests pass; tests cover offline/reconnect behavior, 401/revoked transitions, duplicate response guards, high-risk approval confirmation, draft persistence, uncertain prompt resend confirmation, and multi-workstation switch/remove revocation.
+- Signed release APK verified with `apksigner verify --print-certs`: APK Signature Scheme v2 true; keystore stored outside the repository.
+
+## Open questions for Step 6+
 
 1. Reliable mapping between hook `session_id` and Claude Desktop UI sessions (including non-active sessions) without relying on titles.
 2. Interactive Desktop validation of `PermissionRequest`, `AskUserQuestion`, and `ExitPlanMode` hooks with project hooks installed by the future installer.

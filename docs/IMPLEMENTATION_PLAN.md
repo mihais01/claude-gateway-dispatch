@@ -53,13 +53,18 @@ Limitations (documented in `docs/FEASIBILITY.md`): state in memory; prompt submi
 
 Remaining backend limitations (tracked in `docs/IMPLEMENTATION_STATUS.md`): loopback HTTP hook ingest (authenticated named pipe planned), no encryption at rest, no pairing rate-limit persistence across restarts, active-session-only prompt submission, interactive Desktop hook validation pending.
 
-## Step 5 — Android application (Flutter)
+## Step 5 — Android application (Flutter) (done)
 
-- Dashboard, session conversation view, permission and question interfaces, prompt composer with drafts/history, settings, pairing flow, secure credential storage, dark/light themes, release APK signing.
+- Flutter app in `mobile/`: pairing/onboarding, dashboard with filters/stats/pending callout, approvals tab, permission detail with high-risk confirmation and expiry countdown, question form (single/multi/custom), session view (latest exchange with Markdown/syntax highlighting, prompt delivery history, retry/resend confirmation, activity events), composer with per-session drafts, settings (diagnostics, paired-device revocation, multi-workstation profiles, theme, local notification preferences), offline/reconnect behavior.
+- Services: `ApiClient` REST/error mapping; `WebSocketRealtimeClient` with snapshot/event/ping/pong/revoked, cursor resume, backoff reconnect; `SecureCredentialStore` (flutter_secure_storage) + `PreferencesStore` (shared_preferences); `AppController` state management with multi-workstation support.
+- Tests: 32 Flutter tests (models/URL/high-risk, API client, controller state/reconnect/revocation/multi-workstation, widget flows, syntax highlighting) and `flutter analyze` clean.
+- Release build: `scripts/setup-android-signing.ps1` (keystore outside repo), `scripts/build-android.ps1`; signed release APK built (`mobile/build/app/outputs/flutter-apk/app-release.apk`, v0.1.0, minSdk 24). CI adds Flutter analyze/test + Android debug build job.
+
+Limitations: full transcript history endpoint pending; question submission depends on pending backend `AskUserQuestion` support; interrupt/close controls hidden (unsupported server operations); notifications preferences stored locally only; on-device install not performed in this environment (no authorized device attached during build).
 
 ## Step 6 — Notifications
 
-- Provider abstraction with self-hosted ntfy, priorities, dedup, quiet hours, reminders, privacy-safe default content, deep links, screen-off delivery validation over Tailscale.
+- Provider abstraction with self-hosted ntfy, priorities, dedup, quiet hours, reminders, privacy-safe default content, deep links, screen-off delivery validation over Tailscale, Android background delivery integration.
 
 ## Step 7 — Windows integration hardening and security hardening
 
@@ -75,13 +80,18 @@ Remaining backend limitations (tracked in `docs/IMPLEMENTATION_STATUS.md`): loop
 
 - SQLite persistence (SQLx migrations, events, interactions, devices, prompt history), explicit state machine, idempotent event processing, recovery after restart, audit log, configurable config/data/log locations, OpenAPI specification, WebSocket stream with cursors.
 
-## Step 5 — Android application (Flutter)
+## Step 5 — Android application (Flutter) (done)
 
-- Dashboard, session conversation view, permission and question interfaces, prompt composer with drafts/history, settings, pairing flow, secure credential storage, dark/light themes, release APK signing.
+- Flutter app in `mobile/`: pairing/onboarding, dashboard with filters/stats/pending callout, approvals tab, permission detail with high-risk confirmation and expiry countdown, question form (single/multi/custom), session view (latest exchange with Markdown/syntax highlighting, prompt delivery history, retry/resend confirmation, activity events), composer with per-session drafts, settings (diagnostics, paired-device revocation, multi-workstation profiles, theme, local notification preferences), offline/reconnect behavior.
+- Services: `ApiClient` REST/error mapping; `WebSocketRealtimeClient` with snapshot/event/ping/pong/revoked, cursor resume, backoff reconnect; `SecureCredentialStore` (flutter_secure_storage) + `PreferencesStore` (shared_preferences); `AppController` state management with multi-workstation support.
+- Tests: 32 Flutter tests (models/URL/high-risk, API client, controller state/reconnect/revocation/multi-workstation, widget flows, syntax highlighting) and `flutter analyze` clean.
+- Release build: `scripts/setup-android-signing.ps1` (keystore outside repo), `scripts/build-android.ps1`; signed release APK built (`mobile/build/app/outputs/flutter-apk/app-release.apk`, v0.1.0, minSdk 24). CI adds Flutter analyze/test + Android debug build job.
+
+Limitations: full transcript history endpoint pending; question submission depends on pending backend `AskUserQuestion` support; interrupt/close controls hidden (unsupported server operations); notifications preferences stored locally only; on-device install not performed in this environment (no authorized device attached during build).
 
 ## Step 6 — Notifications
 
-- Provider abstraction with self-hosted ntfy, priorities, dedup, quiet hours, reminders, privacy-safe default content, deep links, screen-off delivery validation over Tailscale.
+- Provider abstraction with self-hosted ntfy, priorities, dedup, quiet hours, reminders, privacy-safe default content, deep links, screen-off delivery validation over Tailscale, Android background delivery integration.
 
 ## Step 7 — Windows integration hardening and security hardening
 

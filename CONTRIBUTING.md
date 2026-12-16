@@ -40,6 +40,20 @@ pwsh -File scripts/demo.ps1
 
 `scripts/demo.ps1` starts a local backend and runs two synthetic Claude Code sessions; see the [README](README.md) for details.
 
+Android app:
+
+```powershell
+cd mobile
+flutter pub get
+flutter analyze
+flutter test
+cd ..
+pwsh -File scripts/setup-android-signing.ps1   # local keystore outside the repo
+pwsh -File scripts/build-android.ps1            # release APK + SHA-256
+```
+
+Never commit Android signing keys, `key.properties`, or local.properties. Tests use synthetic fixtures/fake transports only.
+
 ## What the Git hooks check
 
 - `pre-commit`: Gitleaks scan of staged changes + local-environment privacy scan.

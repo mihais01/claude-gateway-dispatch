@@ -2,7 +2,7 @@
 
 Monitor and control Claude Code sessions running in the official Claude Desktop app on Windows from an Android phone, over a private network.
 
-> **Status: Step 4 complete (production backend foundations).** The repository contains a SQLite-persisted Rust backend with configuration files/OS directories, device pairing and authentication, remote permission approval, remote prompt submission through a Windows UI Automation helper (`crc-uia`), audit logging, pairing rate limiting, OpenAPI specification, and resumable SSE/WebSocket event streams. The Flutter Android app, notifications, installer, and further hardening are planned in later steps. See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) and [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
+> **Status: Step 5 complete (Flutter Android application).** The repository contains the SQLite-persisted Rust backend (pairing/auth, remote permission approval, prompt submission via `crc-uia`, audit, rate limiting, OpenAPI, resumable SSE/WebSocket) and a Flutter Android app with pairing, dashboard, approvals, question UI, session view, prompt delivery/drafts, settings, secure credential storage, and a signed release APK build. Notifications, installer/startup, transcript reader/Desktop hardening, and release automation are planned in later steps. See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md), [docs/ANDROID.md](docs/ANDROID.md), and [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
 
 This is an independent open-source project. It is not affiliated with, endorsed by, or supported by Anthropic.
 
@@ -24,6 +24,18 @@ Claude Code hooks ──► crc-hook ──► local-only ingest ──► crc-b
 - **Configuration and operations:** defaults < TOML config file (`--config` / `CRC_CONFIG_PATH` / OS config dir) < environment overrides; OS-convention data/log directories (`%LOCALAPPDATA%\claude-remote-control\{data,logs}` on Windows); daily rolling tracing logs; graceful shutdown; configurable event retention pruning; `/api/v1/health` reports database status and uptime.
 - **Event cursors:** SSE (`/api/v1/events`) and WebSocket (`/api/v1/ws`) resume with `?since=<seq>` / `Last-Event-ID` from durable SQLite history beyond the in-memory ring; WebSocket supports ping/pong and closes on device revocation.
 - **Security/ops controls:** pairing attempts are rate limited per IP and globally (429 + `Retry-After`); audit log records pairing, device, interaction, and prompt actions (`GET /api/v1/audit`); hook payload dedupe using strong identifiers (`prompt_id`/`tool_use_id`) is persisted; session state transitions are checked against an explicit graph.
+
+## Android app (Step 5)
+
+See [docs/ANDROID.md](docs/ANDROID.md) for features, requirements (Android 7.0+), signing, installation, and limitations.
+
+```powershell
+pwsh -File scripts/setup-android-signing.ps1   # one-time local keystore outside the repo
+pwsh -File scripts/build-android.ps1            # analyze, test, build release APK
+pwsh -File scripts/build-android.ps1 -Install   # + adb install -r when a device is connected
+```
+
+The app pairs with the workstation URL and single-use pairing code, stores device tokens in Android Keystore-backed secure storage, resumes WebSocket cursors after reconnect, keeps approvals/drafts during outages, and shows prompt delivery states (`QUEUED`…`CONFIRMED`/`FAILED`/`DELIVERY_UNCERTAIN`).
 
 ## Demo (Windows, PowerShell 7)
 
@@ -74,7 +86,8 @@ See [docs/API.md](docs/API.md) and [docs/openapi.yaml](docs/openapi.yaml) for th
 crates/backend/             Rust backend: hooks, interactions, auth/pairing, prompts, SQLite store, config, SSE/WS, dashboard
 crates/claude-hooks/        crc-hook: fast hook relay + blocking PermissionRequest decision relay
 crates/windows-automation/  crc-uia: Windows UI Automation submit/inspect helper
-scripts/                    Demo, security/privacy checks, hooks installer, Gitleaks installer, tooling tests
+mobile/                     Flutter Android application, tests, Android build/signing config
+scripts/                    Demo, Android build/signing, security/privacy checks, hooks installer, Gitleaks installer, tooling tests
 .githooks/                  Repository-owned pre-commit, commit-msg, pre-push hooks
 config/                     Default and example TOML configuration templates
 docs/                       Feasibility, plan, status, threat model, decisions, API, architecture, config
@@ -91,6 +104,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 pwsh -File scripts/test-tooling.ps1
 pwsh -File scripts/security-check.ps1 -All -History
+cd mobile; flutter pub get; flutter analyze; flutter test; cd ..
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) for the roadmap.

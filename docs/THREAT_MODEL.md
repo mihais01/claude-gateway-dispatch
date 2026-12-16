@@ -1,6 +1,6 @@
 # Threat Model
 
-- **Status:** Updated after Step 4 (persistence, audit, rate limiting, WS); expanded during Phase 7 security hardening.
+- **Status:** Updated after Step 5 (Android app); expanded during Phase 7 security hardening.
 - **Scope:** Windows backend, Claude Code hook relay, Claude Desktop integration (`crc-uia`), mobile app, notifications, private networking, installer/updater.
 
 Claude Remote Control is a privileged remote-control system that can indirectly cause code execution on a workstation through existing Claude Code sessions. It must mirror Claude Code's permissions rather than bypass them.
@@ -50,6 +50,10 @@ Claude Remote Control is a privileged remote-control system that can indirectly 
 | DoS via large transcripts/payloads/logs | Resource exhaustion | Bounded events ring, bounded interactions (1000), bounded devices (50), bounded challenges (20), prompt length limit 100k, bounded HTTP response in hook, configurable event retention pruning, hook dedupe cache cap, rate-limited pairing, bounded resume backlog | Request body size limits, backpressure, log rotation size caps |
 | Audit evasion / missing history | Harder incident response | Persisted `audit_log` for pairing/device/interaction/prompt/recovery actions exposed via authenticated `/api/v1/audit`; no secrets or prompt text in audit details | Tamper-evident logging, log backup/retention policy, audit review tests |
 | Local database/log disclosure | Private session data exposure | Data/logs stored under per-user OS directories; token hashes only; config rejects unknown keys; public repo templates contain placeholders only | Encryption at rest, ACL verification, diagnostic export redaction |
+| Mobile credential theft / insecure storage | Impersonation, remote approvals | Android tokens stored only in Keystore-backed `flutter_secure_storage`; preferences/drafts separate; tokens never logged; 401/revocation returns app to pairing; device revocation available in settings | Biometric app lock (optional), certificate pinning for future HTTPS, root/tamper detection |
+| Mobile offline/uncertain state misuse | Duplicate prompts, stale approvals | No auto-approve on disconnect; pending interactions stay visible only while backend lists them; duplicate submit guards server+client; uncertain resend requires explicit confirmation dialog; drafts kept locally | Persist/queue offline actions with clear reconciliation UX (not implemented) |
+| Cleartext mobile transport | Local network interception | Recommended Tailscale/WireGuard private transport; Android cleartext permitted only for that model; docs warn not to expose backend publicly | Optional HTTPS/WSS with certificate settings |
+| Android signing key leakage | Malicious update distribution | Keystore and key.properties kept outside Git; random passwords never printed; scripts refuse to overwrite; debug signing fallback only for local builds and flagged | CI secrets for official release signing, release artifact verification, SBOM/provenance |
 
 ## Assumptions
 

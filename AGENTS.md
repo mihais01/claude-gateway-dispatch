@@ -11,6 +11,7 @@ Independent open-source remote control for Claude Code sessions in Claude Deskto
 - `crates/backend/` — Rust backend (Axum, Tokio, SQLx SQLite). Modules: `model`, `state`, `store`, `config`, `hooks`, `interactions`, `auth`, `prompts`, `automation`, `api`; migrations in `migrations/`, dashboard asset in `src/dashboard.html`. Local router has hook ingest/pairing/device admin; remote router requires device auth. OpenAPI contract in `docs/openapi.yaml` is enforced by `tests/openapi_contract.rs`.
 - `crates/claude-hooks/` — `crc-hook` binary: forwards hook JSON to local backend; blocks on `PermissionRequest` wait and prints exact allow/deny JSON, otherwise exits silently for local fallback.
 - `crates/windows-automation/` — `crc-uia` binary: UI Automation `submit-prompt` (active-session verification, draft protection, Send invocation) and `inspect`.
+- `mobile/` — Flutter Android app (`lib/models`, `services`, `controllers`, `screens`, `widgets`, `utils`; `test/` with fakes/widget tests). Tokens in `flutter_secure_storage`; preferences/drafts in `shared_preferences`. Android signing material lives outside Git (`mobile/android/key.properties` ignored).
 - `scripts/` — PowerShell 7 development/demo/security scripts.
 - `.githooks/` — repository-owned hooks enabled by `scripts/install-git-hooks.ps1` (`core.hooksPath`).
 - `config/` — default and example TOML templates (never real secrets/addresses).
@@ -28,6 +29,8 @@ cargo fmt --all --check
 pwsh -File scripts/test-tooling.ps1
 pwsh -File scripts/security-check.ps1 -All -History
 pwsh -File scripts/demo.ps1                # permission demo; -AutoDecision approve|reject for smoke
+cd mobile && flutter analyze && flutter test && cd ..
+pwsh -File scripts/build-android.ps1       # release APK; requires local signing setup
 ```
 
 Configuration precedence: defaults < TOML file (`--config`, `CRC_CONFIG_PATH`, OS config dir) < env overrides. See `docs/CONFIGURATION.md`. Tests use in-memory `new_state*` helpers; persistent behavior uses `open_persistent_state` with a temp SQLite file (see `tests/step4.rs`).

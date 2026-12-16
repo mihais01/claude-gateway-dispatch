@@ -4,57 +4,41 @@ Current step: **Step 4 — Production backend foundations: complete, awaiting re
 
 ## Completed
 
-### Step 1 — Live event pipeline demo
+### Steps 1–4
 
-- Rust workspace with `crc-backend` and `crc-hook`; in-memory event pipeline, loopback-only hook ingestion, SSE dashboard, synthetic demo runner, initial tests.
+- **Step 1:** Rust event pipeline demo (`crc-hook` → `crc-backend` → SSE dashboard).
+- **Step 2:** Feasibility probes (PermissionRequest allow/deny, transcript JSONL schema, UIA RawView), Gitleaks/privacy security foundation, repository Git hooks, community docs, CI/security workflows, ADRs 0001–0002.
+- **Step 3:** Pairing/auth, blocking permission interactions, prompt pipeline with hook confirmation, `crc-uia` UI Automation helper, dashboard UI, live CLI/Desktop verification.
+- **Step 4:** SQLite persistence + migration runner + crash recovery, config/OS dirs/tracing/graceful shutdown, audit log, pairing rate limiting, persisted hook dedupe, state transition checks, durable SSE backlog, WebSocket `/api/v1/ws`, OpenAPI contract, docs (44 Rust tests at Step 4).
 
-### Step 2 — Feasibility gates and public repository foundation
+### Step 5 — Android application (Flutter)
 
-- Gitleaks config + pinned checksum-verified installer; local-environment privacy scan; Conventional Commits validator; repository-owned Git hooks; tooling self-tests; threat model; ADRs 0001/0002; community docs; GitHub templates, Dependabot, CI/security workflows.
-- Feasibility probes: `PermissionRequest` allow/deny, transcript schema, UIA RawView accessibility tree, hook protocol research.
-
-### Step 3 — Minimal end-to-end remote interaction slice
-
-- Pairing/auth (single-use loopback challenges, hashed bearer token + HttpOnly cookie, revocation closing SSE), blocking permission interactions with expiry/session/request binding and no-auto-approve fallback, prompt pipeline with delivery states/idempotency/hook confirmation, `crc-uia` Windows UI Automation helper, dashboard pairing/permission/composer UI, Step 3 demo.
-- Live verified: real Claude CLI permission approve/reject via paired remote API; `crc-uia` prompt submission into live Claude Desktop session with transcript verification and draft/wrong-target refusals.
-
-### Step 4 — Production backend foundations
-
-- **Persistence:** `crates/backend/src/store.rs` SQLite via SQLx 0.9 / libsqlite3-sys 0.39, embedded migration `migrations/0001_initial.sql` (devices, pairing_challenges, sessions, events, interactions, prompts, audit_log, hook_dedupe) with a `schema_migrations` runner, WAL + `synchronous=NORMAL` + busy timeout. Write-through from runtime state; startup rehydration and crash recovery:
-  - pending interactions → `EXPIRED` (+ event/audit);
-  - non-terminal prompts → `DELIVERY_UNCERTAIN` (never auto-resent);
-  - active sessions → `DISCONNECTED` until new hook activity;
-  - sequence continues from `MAX(events.seq)`.
-- **Configuration/ops:** `config.rs` precedence defaults < TOML file (`--config`, `CRC_CONFIG_PATH`, OS config dir) < env overrides with unknown-key rejection; OS-convention config/data/log directories; `config/default.toml` and `config/example.toml`; tracing stdout + daily rolling log file; graceful shutdown with pool close; 2 s interaction expiry ticker; 6 h retention cleanup (`event_retention_days`); health endpoint reports database status/uptime.
-- **Security/audit:** pairing rate limiting per IP and global with 429 + `Retry-After`; audit log persisted + `GET /api/v1/audit` covering pairing/device/interaction/prompt/recovery actions; hook idempotency dedupe (strong identifiers only) persisted in SQLite; explicit `SessionState::can_transition_to` graph used in hooks/recovery; persistence-failure handling for critical responses (revert in-memory interaction on save failure).
-- **Streaming:** durable resume backlog from SQLite for SSE and new WebSocket `/api/v1/ws` (snapshot/event/ping/pong/revoked frames, resume via `?since`/`Last-Event-ID`, revocation closes socket).
-- **Contract/docs:** `docs/openapi.yaml` (OpenAPI 3.0.3) + `crates/backend/tests/openapi_contract.rs`; `docs/API.md`, `docs/CONFIGURATION.md`, `docs/ARCHITECTURE.md`; README/AGENTS/status/plan/threat model/security/changelog/env updates.
-- **Demo:** `scripts/demo.ps1` isolates `CRC_DATA_DIR`/`CRC_LOG_DIR` under `%TEMP%\crc-demo`; persistent backend smoke run approved a real permission session successfully.
-- **Tests added:** `crates/backend/tests/step4.rs` (persistence/recovery across restart incl. device token, pairing code, dedupe, audit; dedupe/state graph; rate limit per-IP and global; WebSocket auth/snapshot/events/resume/ping/revocation; 505-event durable backlog over WebSocket and SSE), `openapi_contract.rs` (3 tests), config unit tests, shipped config template parse test.
+- **Mobile project** (`mobile/`): Flutter 3.47.4 / Dart 3.13.3, application id `io.clauderemotecontrol.claude_remote_control`, minSdk 24, release v0.1.0.
+- **Architecture:** `AppController` (ChangeNotifier) + `AppScope`; `ApiClient` REST/error mapping; `WebSocketRealtimeClient` snapshot/event/ping/pong/revoked with cursor resume and backoff; `SecureCredentialStore` (`flutter_secure_storage`) per-workstation tokens; `PreferencesStore` (`shared_preferences`) for workstations list/active profile, drafts, theme, notification preferences; multi-workstation profiles keyed by normalized URL with switch/remove + server revocation.
+- **Screens:** pairing/onboarding; dashboard (connection banner, stats, pending callout, filter chips, session cards); approvals list; permission detail (full command/JSON/suggestions/expiry/reject explanation/high-risk confirm/busy guard); question form (single/multi/custom/free-text); session view (latest exchange Markdown + `re_highlight` syntax-highlighted code blocks, prompt delivery history with state badges, failed retry/uncertain resend confirmation, expandable activity events, multiline composer + per-session drafts); settings (diagnostics, paired devices + revoke, workstation profiles, unpair, theme System/Light/Dark, local notification privacy/quiet-hours preferences, about).
+- **Tests/tooling:** 32 Flutter tests (models/URL/high-risk, API client, controller pairing/reconnect/revocation/dedupe/prompts/drafts/multi-workstation, widget flows, syntax highlighting), `flutter analyze` clean. `scripts/setup-android-signing.ps1`, `scripts/build-android.ps1`; CI `mobile` job added (pinned `subosito/flutter-action` v2.24.0, analyze, test, debug APK build).
+- **Release build:** signed release APK built with local keystore outside repository (`%LOCALAPPDATA%\claude-remote-control\android-signing\crc-release.jks`, `mobile/android/key.properties` gitignored): `mobile/build/app/outputs/flutter-apk/app-release.apk`, 53.9 MB, SHA-256 `4A1E90F0B657CE91FFDAB9C8DD2DE83B36F534C0412159BB8AA3905ECAEFD5AF`, verified with `apksigner` (APK Signature Scheme v2).
+- **Docs:** `docs/ANDROID.md`, `mobile/README.md`, ADR 0004; README/feasibility/status/plan/threat model/security/changelog/AGENTS/CONTRIBUTING updated.
 
 ## Verified commands
 
-- `cargo fmt --all --check` — pass.
-- `cargo clippy --workspace --all-targets -- -D warnings` — pass.
-- `cargo test --workspace` — 44 tests pass (7 lib unit/config, 1 automation, 6 hook_flow, 3 openapi_contract, 12 step3, 5 step4, 3 crc-hook unit, 7 hook relay).
-- `pwsh -File scripts/test-tooling.ps1` — 15 checks pass.
-- `pwsh -File scripts/security-check.ps1 -All -History` — pass (re-run after commit).
-- `cargo audit` — pass (0 vulnerabilities/warnings; SQLx 0.9.1, libsqlite3-sys 0.39.1, yaml-rust2 for contract tests).
-- `pwsh -File scripts/demo.ps1 -AutoDecision approve` — pass with SQLite data/log dirs, health `database: ok`.
+- Rust: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (44 tests) — pass.
+- Flutter: `flutter analyze` — no issues; `flutter test` — 32 tests pass.
+- Android: `flutter build apk --release` / `scripts/build-android.ps1 -SkipTests` — signed APK built and signature verified.
+- Repository: `scripts/test-tooling.ps1` (15 checks), `scripts/security-check.ps1 -All -History`, `cargo audit` — run after commit.
+- Demo: `scripts/demo.ps1 -AutoDecision approve` persistent backend smoke — pass (Step 4).
 
 ## Known limitations
 
-- Hook ingestion still uses loopback HTTP with a loopback peer check; authenticated local IPC (restricted Windows named pipe) is planned before production hardening.
-- SQLite is not encrypted at rest; protection relies on OS account/profile file permissions. Device token hashes and prompt text are stored in the database.
-- Pairing rate-limit counters and hook dedupe in-memory cache are per-process; dedupe keys are persisted, but rate-limit failure counters reset on restart.
-- Prompt submission only targets the active/foreground Claude Desktop Code session with title + project match (no session-ID ↔ UI mapping or non-active selection); minimized/locked behavior untested.
-- `AskUserQuestion` / `ExitPlanMode` response protocols remain documented/runtime-string verified, not empirically exercised in an interactive Desktop session.
-- Web dashboard remains interim; Flutter Android app with secure credential storage is Step 5.
-- Notifications, installer/startup, doctor/diagnostic export, release automation, OpenAPI-generated mobile models are later steps.
+- Android release APK was built and signature-verified locally, but no authorized Android device was attached via `adb` during the build (`adb devices` empty), so live on-device installation, launch, and real-Tailscale pairing were not executed. The app UI/state was verified with 32 automated tests using a fake HTTP backend/realtime transport. Use `scripts/build-android.ps1 -Install` (or `adb install -r`) once a device is connected.
+- Full transcript history is not yet shown in the session view: the backend exposes latest exchange, prompts, and live events; incremental transcript reader endpoint is pending. Question submission depends on pending backend `AskUserQuestion` interaction support. Interrupt/close-session controls are hidden (no backend operation yet). Notifications are not delivered yet (preferences stored locally only).
+- Android manifest permits cleartext HTTP/WS for the Tailscale/WireGuard private network model; optional HTTPS/WSS is future work.
+- Backend limitations unchanged: loopback HTTP hook ingest (named pipe pending); SQLite/logs unencrypted at rest; rate-limit counters reset on restart; prompt submission active-session-only with title/project match; interactive Desktop hook validation/minimized/locked probes pending.
+- CI workflows (Rust, Flutter) still have not run on GitHub; Android CI debug build relies on hosted Flutter/Android SDK setup.
 - Test sessions created during Step 3 live verification (`CRC desktop demo` and an earlier UIA probe session) remain in the local Claude Desktop sidebar for user removal.
 
-## Next step priorities (Step 5)
+## Next step priorities (Step 6)
 
-1. Flutter Android application: dashboard, session view, permission/question interfaces, prompt composer, settings, pairing flow, secure credential storage, dark/light themes.
-2. Client connectivity to REST + WebSocket/SSE cursors with reconnect/resume; notification deep-link groundwork.
-3. Release APK build/signing configuration outside Git; widget/unit tests with mocked API.
+1. Notification provider abstraction + self-hosted ntfy integration with authenticated/private topics.
+2. Notification engine: event triggers, priorities, deduplication, quiet hours, reminders, per-session preferences, privacy-safe default content, deep links into sessions/approvals.
+3. Android background delivery integration and validation with screen off/backgrounded over Tailscale; document battery implications and offline-workstation monitoring limitations.

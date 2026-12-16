@@ -1,0 +1,75 @@
+# Android Application
+
+Flutter companion app for Claude Remote Control. It connects to the Windows backend over a private network (Tailscale recommended), pairs as a device, and lets you monitor sessions, resolve permission requests, and submit prompts from the phone.
+
+## Requirements
+
+- Android 7.0 (API 24) or newer.
+- Backend running with the remote listener bound to a private interface (for example the workstation's Tailscale address). Never expose the backend to the public internet.
+- Tailscale (or an equivalent private network) reachable from the phone.
+
+The app uses HTTP/WebSocket on the private network. Android's cleartext traffic permission is enabled because Tailscale/WireGuard provides transport encryption; do not use this build over untrusted networks without a VPN. No Firebase or external push provider is used.
+
+## Features
+
+- **First-run pairing:** enter the workstation URL, the single-use pairing code created locally on the workstation, and a device name. The device token is stored using `flutter_secure_storage` (Android Keystore-backed); non-sensitive preferences and drafts use `shared_preferences`.
+- **Dashboard:** connection banner (Live / Connecting / Reconnecting / Offline), session counts, pending-approval callout, filter chips (All / Running / Waiting / Completed / Failed), recent sessions sorted by activity with state badges, project/title/directory, current tool, last prompt/response preview.
+- **Approvals:** ordered pending permission cards with command preview and expiry countdown. Detail screen shows project/session, tool, summary, full command/input, original request JSON, permission suggestions, expiry, optional rejection explanation, and `Approve once` / `Reject`. High-risk command patterns require an explicit confirmation dialog. Buttons disable while a response is in flight; the backend enforces duplicate/expired/cross-session rejection. Nothing is auto-approved on disconnect.
+- **Question interface:** renders single-choice, multi-select, and free-text/custom answers from the documented `AskUserQuestion` structure (`question`, `header`, `options`, `multiSelect`). Backend question resolution is still pending interactive Desktop protocol validation; the UI surfaces server errors without fabricating decisions.
+- **Session view:** session metadata, pending permission banner, latest prompt and assistant response (Markdown with code-block syntax highlighting), prompt history with delivery states (`QUEUED`, `SENDING`, `SUBMITTED`, `CONFIRMED`, `FAILED`, `DELIVERY_UNCERTAIN`), retry for failed prompts and explicitly confirmed resend for uncertain prompts, live activity events with expandable JSON details, and a multiline composer with per-session drafts.
+- **Settings:** workstation details and connection diagnostics (WebSocket state, resume cursor, backend health/database/version/uptime), paired-device list with revocation, multiple workstation profiles (pair/switch/remove with server-side revocation), unpair this phone, appearance (System/Light/Dark), notification preferences stored locally for the future notification step (privacy-safe summaries default on, project name default off, quiet hours), and about/license information.
+- **Offline/reconnect behavior:** WebSocket stream with cursor resume (`?since=<seq>`), exponential reconnect backoff, 15–20 s ping heartbeat, local state retained while offline, drafts preserved, and automatic sign-out to the pairing screen on 401 or device revocation.
+- **Multiple workstations:** profiles are keyed by normalized workstation URL with independent secure-storage tokens and an active-profile selection; switching or removing reconnects/revokes appropriately.
+
+## Building
+
+Prerequisites for contributors: Flutter 3.47.x stable and Android SDK platform/build tools (JDK 17+).
+
+```powershell
+# From the repository root
+pwsh -File scripts/setup-android-signing.ps1   # once per machine; generates a keystore outside the repo
+pwsh -File scripts/build-android.ps1            # analyze + test + release APK (SHA-256 printed)
+pwsh -File scripts/build-android.ps1 -Install   # same, then adb install -r when a device is connected
+pwsh -File scripts/build-android.ps1 -DebugBuild -SkipTests
+```
+
+Manual commands:
+
+```powershell
+cd mobile
+flutter pub get
+flutter analyze
+flutter test
+flutter build apk --release
+```
+
+APK output: `mobile/build/app/outputs/flutter-apk/app-release.apk`.
+
+### Signing
+
+- Release signing is configured by `mobile/android/key.properties` (gitignored) or environment variables `CRC_ANDROID_KEYSTORE`, `CRC_ANDROID_KEYSTORE_PASSWORD`, `CRC_ANDROID_KEY_ALIAS`, `CRC_ANDROID_KEY_PASSWORD`.
+- `scripts/setup-android-signing.ps1` creates a 3072-bit RSA key in `%LOCALAPPDATA%\claude-remote-control\android-signing\crc-release.jks` outside the repository and writes `key.properties` with random passwords; secrets are never printed or committed.
+- Without signing configuration the build falls back to Flutter debug signing for local development; do not distribute debug-signed builds as official releases.
+- **APK updates require the same signing key and a higher `versionCode` in `pubspec.yaml`.** Back up the keystore and passwords; losing them prevents updates to existing installs.
+
+### Installing without development tools
+
+Copy `app-release.apk` to the phone and open it (allow installation from the file manager/browser when prompted), or use ADB when an authorized device is connected:
+
+```powershell
+adb install -r mobile/build/app/outputs/flutter-apk/app-release.apk
+```
+
+## Testing
+
+- `flutter analyze` — clean.
+- `flutter test` — 32 tests: models/URL/high-risk detection, API client and error mapping, controller pairing/reconnect/revocation/dedupe/prompt/draft/multi-workstation state, widget flows for pairing, dashboard, permissions (including high-risk confirmation and busy guard), questions, session retries, settings, offline banner, and syntax highlighting.
+- Tests use a fake HTTP backend, fake realtime transport, in-memory credential/preferences stores, and synthetic payloads; no real device or workstation is required.
+
+## Known limitations (Step 5)
+
+- Full transcript history is not yet shown: the backend exposes session summaries, recent live events, and prompts, but the incremental transcript reader endpoint is a later step. The session screen shows the latest exchange plus live event timeline.
+- Question submissions depend on backend `AskUserQuestion` interaction support, which remains pending interactive Claude Desktop validation.
+- Interrupt and close-session controls are not shown because the backend does not expose those operations yet.
+- Notifications are not delivered in this build; notification preferences are stored locally for Step 6.
+- Android UI was verified with widget/unit tests and a signed release build; live on-device installation requires a connected authorized Android device.
