@@ -58,6 +58,6 @@ Current step: **Step 7 — Windows integration hardening and security hardening:
 
 ## Next step priorities (Step 8)
 
-1. Windows installer/updater/uninstaller, startup/registration, hook installation/merge/rollback with project-scoped settings, doctor/diagnostic export (redacted).
+1. Windows installer/updater/uninstaller, startup/registration, hook installation/merge/rollback with explicit **global (all sessions) vs project/session-only** scope choice, backup/preserve existing settings, scoped uninstall, doctor/diagnostic export (redacted).
 2. Interactive Desktop + locked/minimized/non-active-switch validation on a dedicated test profile/VM; transcript reader endpoint/UI history; event-ordering/outbox-cap/CSRF follow-ups.
 3. Release automation: GitHub Actions release/docs/Android expansion, SBOM/third-party notices (incl. Flutter/Dart + SQLite), signed artifacts/checksums, clean-machine E2E, public publication when repository ownership access is available.
