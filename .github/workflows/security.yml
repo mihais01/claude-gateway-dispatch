@@ -41,3 +41,16 @@ jobs:
 
       - name: Audit dependencies
         run: cargo audit
+
+  cargo-deny:
+    name: Dependency license, ban, and source policy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.22.3 --locked
+
+      - name: Check dependency policy
+        run: cargo deny check advisories bans licenses sources
