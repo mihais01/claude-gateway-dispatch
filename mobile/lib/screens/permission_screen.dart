@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../app_scope.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
+import '../theme.dart';
 import '../widgets/common.dart';
 
 class PermissionScreen extends StatefulWidget {
@@ -78,8 +79,8 @@ class _PermissionScreenState extends State<PermissionScreen> {
             FilledButton(
               key: const Key('high-risk-confirm'),
               style: FilledButton.styleFrom(
-                backgroundColor: Theme.of(dialogContext).colorScheme.error,
-                foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+                backgroundColor: CrcPalette.of(dialogContext).dangerFill,
+                foregroundColor: CrcPalette.of(dialogContext).onDanger,
               ),
               onPressed: () => Navigator.of(dialogContext).pop(true),
               child: const Text('Approve anyway'),

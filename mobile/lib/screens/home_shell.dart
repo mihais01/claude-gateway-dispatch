@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../app_scope.dart';
 import '../controllers/app_controller.dart';
+import '../theme.dart';
 import '../widgets/common.dart';
 import 'approvals_tab.dart';
 import 'dashboard_tab.dart';
@@ -25,7 +26,7 @@ class _HomeShellState extends State<HomeShell> {
     final scheme = theme.colorScheme;
     final connection = controller.connectionPhase;
     final (connectionLabel, connectionColor) = switch (connection) {
-      ConnectionPhase.connected => ('Live', const Color(0xFF2F7D4F)),
+      ConnectionPhase.connected => ('Live', CrcPalette.of(context).textSuccess),
       ConnectionPhase.connecting => ('Connecting', scheme.tertiary),
       ConnectionPhase.reconnecting => ('Reconnecting', scheme.tertiary),
       ConnectionPhase.disconnected => ('Offline', scheme.error),

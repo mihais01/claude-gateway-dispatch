@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../controllers/app_controller.dart';
 import '../services/api_client.dart';
+import '../theme.dart';
 import '../widgets/common.dart';
 
 class PairingScreen extends StatefulWidget {
@@ -84,7 +85,7 @@ class _PairingScreenState extends State<PairingScreen> {
                         width: 14,
                         height: 14,
                         decoration: BoxDecoration(
-                          color: scheme.primary,
+                          color: CrcPalette.of(context).brand,
                           shape: BoxShape.circle,
                         ),
                       ),

@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Mobile app theme now matches Claude Desktop 19.28495.1.0 CDS tokens for light and dark modes (exact canvas/sidebar/card/popover/bubble fills, ink, hairlines, primary buttons, and semantic roles), replacing seeded Material 3 colors; added theme token tests and verified with real phone screenshots in both modes.
 - Security hardening: listener configuration requires loopback `bind_local` and rejects wildcard `bind_remote`; both routers enforce same-origin for browser requests carrying `Origin`; hook ingest enforces field length/character caps; privacy-safe notifications sanitize untrusted tool names; prompt submission rechecks closed/disconnected sessions and persists CONFIRMED state; notification retry backoff is exponential; Rust CI uses `--locked`.
 - ntfy provider publishes JSON to the server root with `topic` in the body (ntfy's JSON publish format) instead of posting JSON to `/{topic}`, which ntfy stored as plain text and lost title/priority/tags/click/actions. OpenAPI/architecture/notification docs and provider contract test updated.
 - Upgraded backend persistence dependencies to SQLx 0.9.1 with patched libsqlite3-sys 0.39.1, replaced unmaintained YAML dev dependency, and switched migration execution to an embedded `schema_migrations` runner to keep `cargo audit` clean.

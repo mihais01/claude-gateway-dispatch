@@ -6,42 +6,46 @@ import 'package:re_highlight/styles/atom-one-dark.dart';
 import 'package:re_highlight/styles/atom-one-light.dart';
 
 import '../models/models.dart';
+import '../theme.dart';
 import '../utils/format.dart';
 import '../utils/syntax_highlight.dart';
 
 Color sessionStateColor(BuildContext context, SessionState state) {
   final scheme = Theme.of(context).colorScheme;
+  final palette = CrcPalette.of(context);
   return switch (state) {
     SessionState.running => scheme.primary,
     SessionState.waitingForPermission ||
     SessionState.waitingForUserInput ||
     SessionState.waitingForPlanApproval =>
       scheme.tertiary,
-    SessionState.completed || SessionState.idle => const Color(0xFF2F7D4F),
+    SessionState.completed || SessionState.idle => palette.textSuccess,
     SessionState.failed ||
     SessionState.interrupted ||
     SessionState.disconnected =>
-      scheme.error,
+      palette.textDanger,
     _ => scheme.outline,
   };
 }
 
 Color promptStatusColor(BuildContext context, PromptStatus status) {
   final scheme = Theme.of(context).colorScheme;
+  final palette = CrcPalette.of(context);
   return switch (status) {
     PromptStatus.queued || PromptStatus.sending => scheme.primary,
     PromptStatus.submitted || PromptStatus.deliveryUncertain => scheme.tertiary,
-    PromptStatus.confirmed => const Color(0xFF2F7D4F),
-    PromptStatus.failed => scheme.error,
+    PromptStatus.confirmed => palette.textSuccess,
+    PromptStatus.failed => palette.textDanger,
   };
 }
 
 Color interactionStatusColor(BuildContext context, InteractionStatus status) {
   final scheme = Theme.of(context).colorScheme;
+  final palette = CrcPalette.of(context);
   return switch (status) {
     InteractionStatus.pending => scheme.tertiary,
-    InteractionStatus.approved => const Color(0xFF2F7D4F),
-    InteractionStatus.rejected => scheme.error,
+    InteractionStatus.approved => palette.textSuccess,
+    InteractionStatus.rejected => palette.textDanger,
     _ => scheme.outline,
   };
 }
@@ -141,19 +145,19 @@ class ErrorBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final palette = CrcPalette.of(context);
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: scheme.errorContainer,
+        color: palette.dangerBgOpaque,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: scheme.error.withValues(alpha: 0.35)),
+        border: Border.all(color: palette.borderDanger),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(Icons.error_outline, size: 18, color: scheme.onErrorContainer),
+          Icon(Icons.error_outline, size: 18, color: palette.textDanger),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
@@ -161,7 +165,7 @@ class ErrorBanner extends StatelessWidget {
               style: Theme.of(context)
                   .textTheme
                   .bodySmall
-                  ?.copyWith(color: scheme.onErrorContainer),
+                  ?.copyWith(color: palette.textDanger),
             ),
           ),
         ],

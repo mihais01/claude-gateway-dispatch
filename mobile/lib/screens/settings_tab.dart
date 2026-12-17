@@ -6,6 +6,7 @@ import '../app_scope.dart';
 import '../controllers/app_controller.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
+import '../theme.dart';
 import '../utils/format.dart';
 import '../widgets/common.dart';
 import 'pairing_screen.dart';
@@ -243,7 +244,7 @@ class _SettingsTabState extends State<SettingsTab> {
                         StatusBadge(
                           label: connectionLabel,
                           color: controller.connectionPhase == ConnectionPhase.connected
-                              ? const Color(0xFF2F7D4F)
+                              ? CrcPalette.of(context).textSuccess
                               : controller.connectionPhase == ConnectionPhase.disconnected
                                   ? scheme.error
                                   : scheme.tertiary,
