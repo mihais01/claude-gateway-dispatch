@@ -2,6 +2,7 @@
 
 use crate::auth::AuthDevice;
 use crate::model::*;
+use crate::notifications::{cancel_permission_reminder, notify_interaction_expired};
 use crate::state::{now_ms, preview, remaining_ms, AppState, InteractionDecision};
 use axum::{
     extract::{Extension, Path, Query, State},
@@ -146,6 +147,8 @@ pub(crate) async fn expire_interaction(
             })),
         )
         .await;
+    cancel_permission_reminder(state, interaction_id).await;
+    notify_interaction_expired(state, &updated).await;
     Some(updated)
 }
 
@@ -406,6 +409,8 @@ pub(crate) async fn respond_interaction(
         )
         .await;
         clear_session_pending(&state, &updated.session_id, &id).await;
+        cancel_permission_reminder(&state, &id).await;
+        notify_interaction_expired(&state, &updated).await;
         state
             .audit(
                 "interaction.expired",
@@ -464,6 +469,7 @@ pub(crate) async fn respond_interaction(
     )
     .await;
     clear_session_pending(&state, &updated.session_id, &id).await;
+    cancel_permission_reminder(&state, &id).await;
     state
         .audit(
             "interaction.resolved",

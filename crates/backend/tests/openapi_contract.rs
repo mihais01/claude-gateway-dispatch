@@ -25,6 +25,11 @@ const EXPECTED_OPERATIONS: &[(&str, &str)] = &[
     ("/api/v1/devices", "get"),
     ("/api/v1/devices/{id}", "delete"),
     ("/api/v1/audit", "get"),
+    ("/api/v1/notifications", "get"),
+    ("/api/v1/notifications/settings", "get"),
+    ("/api/v1/notifications/settings", "put"),
+    ("/api/v1/notifications/test", "post"),
+    ("/api/v1/sessions/{id}/notifications", "put"),
 ];
 
 fn yaml_to_json(node: &yaml_rust2::Yaml) -> Value {
@@ -204,6 +209,10 @@ fn path_parameters_are_declared_and_schemas_present() {
         "PromptRecord",
         "AuditEntry",
         "PermissionHookDecision",
+        "NotificationRecord",
+        "NotificationSettings",
+        "NotificationSettingsResponse",
+        "SessionNotificationPrefs",
     ] {
         assert!(schemas.contains_key(required), "missing schema {required}");
     }

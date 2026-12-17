@@ -2,10 +2,14 @@
 
 use crate::auth::AuthDevice;
 use crate::model::*;
+use crate::notifications::{
+    load_persisted_notification_settings, notify_for_event, notify_interaction_expired,
+    resume_pending_notifications, NoopNotificationProvider, NotificationProvider,
+};
 use crate::prompts::{PromptSubmitter, UnavailablePromptSubmitter};
 use crate::store::SqliteStore;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::Path as FsPath;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -30,6 +34,21 @@ pub struct Config {
     pub pairing_rate_limit_attempts: u32,
     pub pairing_rate_limit_window_ms: u64,
     pub pairing_global_rate_limit_attempts: u32,
+    pub notifications_enabled: bool,
+    pub ntfy_url: Option<String>,
+    pub ntfy_topic: Option<String>,
+    pub ntfy_token: Option<String>,
+    pub ntfy_username: Option<String>,
+    pub ntfy_password: Option<String>,
+    pub notification_reminder_ms: u64,
+    pub notification_quiet_hours_enabled: bool,
+    pub notification_quiet_hours_start_minutes: u32,
+    pub notification_quiet_hours_end_minutes: u32,
+    pub notification_privacy_safe_content: bool,
+    pub notification_include_project_name: bool,
+    pub notification_quiet_hours_bypass_urgent: bool,
+    pub notification_max_attempts: u32,
+    pub notification_retry_base_ms: u64,
 }
 
 impl Default for Config {
@@ -43,6 +62,36 @@ impl Default for Config {
             pairing_rate_limit_attempts: 10,
             pairing_rate_limit_window_ms: 300_000,
             pairing_global_rate_limit_attempts: 100,
+            notifications_enabled: true,
+            ntfy_url: None,
+            ntfy_topic: None,
+            ntfy_token: None,
+            ntfy_username: None,
+            ntfy_password: None,
+            notification_reminder_ms: 60_000,
+            notification_quiet_hours_enabled: false,
+            notification_quiet_hours_start_minutes: 22 * 60,
+            notification_quiet_hours_end_minutes: 7 * 60,
+            notification_privacy_safe_content: true,
+            notification_include_project_name: false,
+            notification_quiet_hours_bypass_urgent: true,
+            notification_max_attempts: 3,
+            notification_retry_base_ms: 1000,
+        }
+    }
+}
+
+impl Config {
+    pub fn default_notification_settings(&self) -> NotificationSettings {
+        NotificationSettings {
+            enabled: self.notifications_enabled,
+            privacy_safe_content: self.notification_privacy_safe_content,
+            include_project_name: self.notification_include_project_name,
+            quiet_hours_enabled: self.notification_quiet_hours_enabled,
+            quiet_hours_start_minutes: self.notification_quiet_hours_start_minutes,
+            quiet_hours_end_minutes: self.notification_quiet_hours_end_minutes,
+            quiet_hours_bypass_urgent: self.notification_quiet_hours_bypass_urgent,
+            permission_reminder_ms: self.notification_reminder_ms,
         }
     }
 }
@@ -104,6 +153,13 @@ pub struct AppState {
     pub(crate) audit: RwLock<VecDeque<AuditEntry>>,
     pub(crate) next_audit_id: AtomicI64,
     pub(crate) started_at_ms: u64,
+    pub(crate) notifier: Arc<dyn NotificationProvider>,
+    pub(crate) notification_settings: RwLock<NotificationSettings>,
+    pub(crate) session_notification_prefs: RwLock<HashMap<String, SessionNotificationPrefs>>,
+    pub(crate) notification_records: RwLock<VecDeque<NotificationRecord>>,
+    pub(crate) notification_dedupe: RwLock<HashSet<String>>,
+    pub(crate) next_notification_id: AtomicI64,
+    pub(crate) notification_reminders: Mutex<HashMap<String, tokio::task::AbortHandle>>,
 }
 
 pub fn new_state() -> (Arc<AppState>, broadcast::Receiver<Event>) {
@@ -114,6 +170,15 @@ pub fn new_state_with(
     config: Config,
     submitter: Arc<dyn PromptSubmitter>,
 ) -> (Arc<AppState>, broadcast::Receiver<Event>) {
+    new_state_with_notifications(config, submitter, Arc::new(NoopNotificationProvider))
+}
+
+pub fn new_state_with_notifications(
+    config: Config,
+    submitter: Arc<dyn PromptSubmitter>,
+    notifier: Arc<dyn NotificationProvider>,
+) -> (Arc<AppState>, broadcast::Receiver<Event>) {
+    let notification_settings = config.default_notification_settings();
     let (tx, rx) = broadcast::channel(256);
     let (revocations, _rev_rx) = broadcast::channel(64);
     (
@@ -139,6 +204,13 @@ pub fn new_state_with(
             audit: RwLock::new(VecDeque::new()),
             next_audit_id: AtomicI64::new(1),
             started_at_ms: now_ms(),
+            notifier,
+            notification_settings: RwLock::new(notification_settings),
+            session_notification_prefs: RwLock::new(HashMap::new()),
+            notification_records: RwLock::new(VecDeque::new()),
+            notification_dedupe: RwLock::new(HashSet::new()),
+            next_notification_id: AtomicI64::new(1),
+            notification_reminders: Mutex::new(HashMap::new()),
         }),
         rx,
     )
@@ -154,6 +226,21 @@ pub async fn open_persistent_state(
     submitter: Arc<dyn PromptSubmitter>,
     database_path: &FsPath,
 ) -> Result<(Arc<AppState>, broadcast::Receiver<Event>), String> {
+    open_persistent_state_with_notifications(
+        config,
+        submitter,
+        Arc::new(NoopNotificationProvider),
+        database_path,
+    )
+    .await
+}
+
+pub async fn open_persistent_state_with_notifications(
+    config: Config,
+    submitter: Arc<dyn PromptSubmitter>,
+    notifier: Arc<dyn NotificationProvider>,
+    database_path: &FsPath,
+) -> Result<(Arc<AppState>, broadcast::Receiver<Event>), String> {
     let store = SqliteStore::connect(database_path).await?;
     let now = now_ms();
     if config.event_retention_days > 0 {
@@ -166,6 +253,16 @@ pub async fn open_persistent_state(
         tracing::warn!(error = %error, "hook dedupe prune failed");
     }
     let _ = store.delete_expired_pairing(now).await;
+    let notification_defaults = config.default_notification_settings();
+    let notification_settings =
+        load_persisted_notification_settings(&store, notification_defaults).await;
+    let session_notification_prefs: HashMap<String, SessionNotificationPrefs> = store
+        .load_session_notification_prefs()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|prefs| (prefs.session_id.clone(), prefs))
+        .collect();
     let loaded = store.load_all().await?;
 
     let (tx, rx) = broadcast::channel(256);
@@ -228,9 +325,17 @@ pub async fn open_persistent_state(
         audit: RwLock::new(loaded.audit.into()),
         next_audit_id: AtomicI64::new(loaded.audit_max_id + 1),
         started_at_ms: now,
+        notifier,
+        notification_settings: RwLock::new(notification_settings),
+        session_notification_prefs: RwLock::new(session_notification_prefs),
+        notification_records: RwLock::new(VecDeque::new()),
+        notification_dedupe: RwLock::new(HashSet::new()),
+        next_notification_id: AtomicI64::new(1),
+        notification_reminders: Mutex::new(HashMap::new()),
     });
 
     recover_persisted_state(&state).await;
+    resume_pending_notifications(&state).await;
     Ok((state, rx))
 }
 
@@ -278,6 +383,7 @@ async fn recover_persisted_state(state: &Arc<AppState>) {
                 })),
             )
             .await;
+        notify_interaction_expired(state, &interaction).await;
     }
 
     // In-flight prompts became unconfirmable when the backend stopped.
@@ -375,7 +481,7 @@ async fn recover_persisted_state(state: &Arc<AppState>) {
                     Some(serde_json::json!({ "reason": "backend_restart" })),
                 )
                 .await;
-            let _ = state
+            let event = state
                 .emit(
                     &session_id,
                     "SessionDisconnected",
@@ -383,6 +489,7 @@ async fn recover_persisted_state(state: &Arc<AppState>) {
                     Some(serde_json::json!({ "reason": "backend_restart" })),
                 )
                 .await;
+            notify_for_event(state, &event).await;
         }
     }
 
@@ -667,6 +774,12 @@ impl AppState {
                 0
             }
         };
+        if self.config.event_retention_days > 0 {
+            let cutoff = now.saturating_sub(self.config.event_retention_days * 86_400_000);
+            if let Err(error) = store.prune_notifications(cutoff).await {
+                tracing::error!(error = %error, "failed to prune notification outbox");
+            }
+        }
         (events_pruned, dedupe_pruned)
     }
 

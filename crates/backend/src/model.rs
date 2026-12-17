@@ -299,3 +299,131 @@ pub struct AuditEntry {
     pub prompt_id: Option<String>,
     pub detail: Option<Value>,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum NotificationPriority {
+    Min,
+    Low,
+    Default,
+    High,
+    Urgent,
+}
+
+impl NotificationPriority {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Min => 1,
+            Self::Low => 2,
+            Self::Default => 3,
+            Self::High => 4,
+            Self::Urgent => 5,
+        }
+    }
+
+    pub fn parse_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Min,
+            2 => Self::Low,
+            4 => Self::High,
+            5 => Self::Urgent,
+            _ => Self::Default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NotificationSettings {
+    pub enabled: bool,
+    pub privacy_safe_content: bool,
+    pub include_project_name: bool,
+    pub quiet_hours_enabled: bool,
+    pub quiet_hours_start_minutes: u32,
+    pub quiet_hours_end_minutes: u32,
+    pub quiet_hours_bypass_urgent: bool,
+    pub permission_reminder_ms: u64,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            privacy_safe_content: true,
+            include_project_name: false,
+            quiet_hours_enabled: false,
+            quiet_hours_start_minutes: 22 * 60,
+            quiet_hours_end_minutes: 7 * 60,
+            quiet_hours_bypass_urgent: true,
+            permission_reminder_ms: 60_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionNotificationPrefs {
+    pub session_id: String,
+    pub muted: bool,
+    pub reminders_enabled: bool,
+}
+
+impl SessionNotificationPrefs {
+    pub fn defaults(session_id: &str) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            muted: false,
+            reminders_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum NotificationDeliveryStatus {
+    Pending,
+    Sent,
+    Failed,
+    Suppressed,
+}
+
+impl NotificationDeliveryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "PENDING",
+            Self::Sent => "SENT",
+            Self::Failed => "FAILED",
+            Self::Suppressed => "SUPPRESSED",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "PENDING" => Self::Pending,
+            "SENT" => Self::Sent,
+            "FAILED" => Self::Failed,
+            _ => Self::Suppressed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationRecord {
+    pub id: i64,
+    pub dedupe_key: String,
+    pub session_id: Option<String>,
+    pub interaction_id: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub priority: NotificationPriority,
+    pub tags: Vec<String>,
+    pub click_url: Option<String>,
+    pub actions: Vec<Value>,
+    pub status: NotificationDeliveryStatus,
+    pub attempts: u32,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub sent_at: Option<u64>,
+    pub error: Option<String>,
+    pub reason: Option<String>,
+}

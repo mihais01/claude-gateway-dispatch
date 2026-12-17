@@ -1,6 +1,7 @@
 //! Configuration loading: defaults < TOML file < environment overrides.
 
 use crate::automation::CommandPromptSubmitter;
+use crate::notifications::{build_notification_provider, NotificationProvider};
 use crate::prompts::PromptSubmitter;
 use crate::state::Config;
 use serde::Deserialize;
@@ -25,6 +26,21 @@ pub struct FileConfig {
     pub pairing_rate_limit_attempts: Option<u32>,
     pub pairing_rate_limit_window_ms: Option<u64>,
     pub pairing_global_rate_limit_attempts: Option<u32>,
+    pub notifications_enabled: Option<bool>,
+    pub ntfy_url: Option<String>,
+    pub ntfy_topic: Option<String>,
+    pub ntfy_token: Option<String>,
+    pub ntfy_username: Option<String>,
+    pub ntfy_password: Option<String>,
+    pub notification_reminder_ms: Option<u64>,
+    pub notification_quiet_hours_enabled: Option<bool>,
+    pub notification_quiet_hours_start_minutes: Option<u32>,
+    pub notification_quiet_hours_end_minutes: Option<u32>,
+    pub notification_privacy_safe_content: Option<bool>,
+    pub notification_include_project_name: Option<bool>,
+    pub notification_quiet_hours_bypass_urgent: Option<bool>,
+    pub notification_max_attempts: Option<u32>,
+    pub notification_retry_base_ms: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -33,6 +49,7 @@ pub struct EffectiveConfig {
     pub bind_remote: Option<String>,
     pub config: Config,
     pub submitter: Arc<dyn PromptSubmitter>,
+    pub notifier: Arc<dyn NotificationProvider>,
     pub database_path: PathBuf,
     pub data_dir: PathBuf,
     pub log_dir: PathBuf,
@@ -58,6 +75,17 @@ fn env_parsed<T: std::str::FromStr>(env: EnvLookup<'_>, key: &str) -> Result<Opt
             .parse::<T>()
             .map(Some)
             .map_err(|_| format!("invalid value for {key}: {raw}")),
+        None => Ok(None),
+    }
+}
+
+fn env_bool(env: EnvLookup<'_>, key: &str) -> Result<Option<bool>, String> {
+    match env_value(env, key) {
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(Some(true)),
+            "0" | "false" | "no" | "off" => Ok(Some(false)),
+            _ => Err(format!("invalid boolean value for {key}: {raw}")),
+        },
         None => Ok(None),
     }
 }
@@ -175,17 +203,68 @@ pub fn resolve_config(file: FileConfig, env: EnvLookup<'_>) -> Result<EffectiveC
         )?
         .or(file.pairing_global_rate_limit_attempts)
         .unwrap_or(defaults.pairing_global_rate_limit_attempts),
+        notifications_enabled: env_bool(env, "CRC_NOTIFICATIONS_ENABLED")?
+            .or(file.notifications_enabled)
+            .unwrap_or(defaults.notifications_enabled),
+        ntfy_url: env_value(env, "CRC_NTFY_URL").or(file.ntfy_url),
+        ntfy_topic: env_value(env, "CRC_NTFY_TOPIC").or(file.ntfy_topic),
+        ntfy_token: env_value(env, "CRC_NTFY_TOKEN").or(file.ntfy_token),
+        ntfy_username: env_value(env, "CRC_NTFY_USERNAME").or(file.ntfy_username),
+        ntfy_password: env_value(env, "CRC_NTFY_PASSWORD").or(file.ntfy_password),
+        notification_reminder_ms: env_parsed(env, "CRC_NOTIFICATION_REMINDER_MS")?
+            .or(file.notification_reminder_ms)
+            .unwrap_or(defaults.notification_reminder_ms),
+        notification_quiet_hours_enabled: env_bool(env, "CRC_NOTIFICATION_QUIET_HOURS_ENABLED")?
+            .or(file.notification_quiet_hours_enabled)
+            .unwrap_or(defaults.notification_quiet_hours_enabled),
+        notification_quiet_hours_start_minutes: env_parsed(
+            env,
+            "CRC_NOTIFICATION_QUIET_START_MINUTES",
+        )?
+        .or(file.notification_quiet_hours_start_minutes)
+        .unwrap_or(defaults.notification_quiet_hours_start_minutes),
+        notification_quiet_hours_end_minutes: env_parsed(
+            env,
+            "CRC_NOTIFICATION_QUIET_END_MINUTES",
+        )?
+        .or(file.notification_quiet_hours_end_minutes)
+        .unwrap_or(defaults.notification_quiet_hours_end_minutes),
+        notification_privacy_safe_content: env_bool(env, "CRC_NOTIFICATION_PRIVACY_SAFE_CONTENT")?
+            .or(file.notification_privacy_safe_content)
+            .unwrap_or(defaults.notification_privacy_safe_content),
+        notification_include_project_name: env_bool(env, "CRC_NOTIFICATION_INCLUDE_PROJECT_NAME")?
+            .or(file.notification_include_project_name)
+            .unwrap_or(defaults.notification_include_project_name),
+        notification_quiet_hours_bypass_urgent: env_bool(env, "CRC_NOTIFICATION_BYPASS_URGENT")?
+            .or(file.notification_quiet_hours_bypass_urgent)
+            .unwrap_or(defaults.notification_quiet_hours_bypass_urgent),
+        notification_max_attempts: env_parsed(env, "CRC_NOTIFICATION_MAX_ATTEMPTS")?
+            .or(file.notification_max_attempts)
+            .unwrap_or(defaults.notification_max_attempts),
+        notification_retry_base_ms: env_parsed(env, "CRC_NOTIFICATION_RETRY_BASE_MS")?
+            .or(file.notification_retry_base_ms)
+            .unwrap_or(defaults.notification_retry_base_ms),
     };
+    if config.notification_quiet_hours_start_minutes > 1439
+        || config.notification_quiet_hours_end_minutes > 1439
+    {
+        return Err("notification quiet hours minutes must be between 0 and 1439".to_string());
+    }
+    if config.notification_max_attempts == 0 || config.notification_max_attempts > 10 {
+        return Err("notification_max_attempts must be between 1 and 10".to_string());
+    }
     let submitter = CommandPromptSubmitter::resolve(
         uia_command.as_deref(),
         std::time::Duration::from_millis(config.automation_submit_timeout_ms),
     );
+    let notifier = build_notification_provider(&config)?;
 
     Ok(EffectiveConfig {
         bind_local,
         bind_remote,
         config,
         submitter,
+        notifier,
         database_path,
         data_dir,
         log_dir,

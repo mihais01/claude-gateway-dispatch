@@ -12,6 +12,7 @@ mod config;
 mod hooks;
 mod interactions;
 mod model;
+mod notifications;
 mod prompts;
 mod state;
 mod store;
@@ -21,15 +22,21 @@ pub use automation::CommandPromptSubmitter;
 pub use config::{default_dirs, load_config, resolve_config, EffectiveConfig, FileConfig};
 pub use interactions::expire_interactions;
 pub use model::{
-    AuditEntry, Event, Interaction, InteractionStatus, PendingInteraction, PromptRecord,
-    PromptStatus, PublicDevice, Session, SessionState,
+    AuditEntry, Event, Interaction, InteractionStatus, NotificationDeliveryStatus,
+    NotificationPriority, NotificationRecord, NotificationSettings, PendingInteraction,
+    PromptRecord, PromptStatus, PublicDevice, Session, SessionNotificationPrefs, SessionState,
+};
+pub use notifications::{
+    build_notification_provider, NoopNotificationProvider, NotificationMessage,
+    NotificationProvider, NotificationReceipt, NtfyProvider,
 };
 pub use prompts::{
     PromptSubmissionRequest, PromptSubmitOutcome, PromptSubmitter, UnavailablePromptSubmitter,
 };
 pub use state::{
-    new_state, new_state_with, open_persistent_state, AppState, Config, DeviceRecord,
-    InteractionDecision, PairingChallenge,
+    new_state, new_state_with, new_state_with_notifications, open_persistent_state,
+    open_persistent_state_with_notifications, AppState, Config, DeviceRecord, InteractionDecision,
+    PairingChallenge,
 };
 
 use api::{
@@ -40,10 +47,14 @@ use api::{
 use axum::{
     extract::Extension,
     middleware,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Router,
 };
 use interactions::list_interactions;
+use notifications::{
+    get_notification_settings, list_notifications, put_notification_settings,
+    put_session_notification_settings, send_test_notification,
+};
 use std::sync::Arc;
 
 /// Local listener router: full local control surface with no device auth.
@@ -68,6 +79,16 @@ pub fn build_local_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/events", get(sse_events))
         .route("/api/v1/ws", get(ws_events))
         .route("/api/v1/audit", get(list_audit))
+        .route("/api/v1/notifications", get(list_notifications))
+        .route(
+            "/api/v1/notifications/settings",
+            get(get_notification_settings).put(put_notification_settings),
+        )
+        .route("/api/v1/notifications/test", post(send_test_notification))
+        .route(
+            "/api/v1/sessions/{id}/notifications",
+            put(put_session_notification_settings),
+        )
         .route("/api/v1/hooks/ingest", post(ingest_hook))
         .route("/api/v1/pairing/challenges", post(create_pairing_challenge))
         .route("/api/v1/devices", get(list_devices))
@@ -99,6 +120,16 @@ pub fn build_remote_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/events", get(sse_events))
         .route("/api/v1/ws", get(ws_events))
         .route("/api/v1/audit", get(list_audit))
+        .route("/api/v1/notifications", get(list_notifications))
+        .route(
+            "/api/v1/notifications/settings",
+            get(get_notification_settings).put(put_notification_settings),
+        )
+        .route("/api/v1/notifications/test", post(send_test_notification))
+        .route(
+            "/api/v1/sessions/{id}/notifications",
+            put(put_session_notification_settings),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,

@@ -133,6 +133,7 @@ fn prompt_from_row(row: &sqlx::sqlite::SqliteRow) -> PromptRecord {
 }
 
 const MIGRATION_V1: &str = include_str!("../migrations/0001_initial.sql");
+const MIGRATION_V2: &str = include_str!("../migrations/0002_notifications.sql");
 
 async fn run_migrations(pool: &SqlitePool) -> Result<(), String> {
     sqlx::query(
@@ -141,29 +142,35 @@ async fn run_migrations(pool: &SqlitePool) -> Result<(), String> {
     .execute(pool)
     .await
     .map_err(|e| map_err("create schema_migrations", e))?;
-    let applied: Option<i64> =
-        sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version = 1")
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| map_err("read schema migrations", e))?;
-    if applied.is_none() {
+    let migrations: [(i64, &str); 2] = [(1, MIGRATION_V1), (2, MIGRATION_V2)];
+    for (version, sql) in migrations {
+        let applied: Option<i64> =
+            sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version = ?")
+                .bind(version)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| map_err("read schema migrations", e))?;
+        if applied.is_some() {
+            continue;
+        }
         let mut transaction = pool
             .begin()
             .await
             .map_err(|e| map_err("begin migration transaction", e))?;
-        sqlx::raw_sql(MIGRATION_V1)
+        sqlx::raw_sql(sql)
             .execute(&mut *transaction)
             .await
-            .map_err(|e| map_err("apply migration 1", e))?;
-        sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?)")
+            .map_err(|e| map_err(&format!("apply migration {version}"), e))?;
+        sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+            .bind(version)
             .bind(crate::state::now_ms() as i64)
             .execute(&mut *transaction)
             .await
-            .map_err(|e| map_err("record migration 1", e))?;
+            .map_err(|e| map_err(&format!("record migration {version}"), e))?;
         transaction
             .commit()
             .await
-            .map_err(|e| map_err("commit migration 1", e))?;
+            .map_err(|e| map_err(&format!("commit migration {version}"), e))?;
     }
     Ok(())
 }
@@ -182,6 +189,35 @@ fn audit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AuditEntry, String> {
         interaction_id: row.get("interaction_id"),
         prompt_id: row.get("prompt_id"),
         detail: parse_detail(detail)?,
+    })
+}
+
+fn notification_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationRecord, String> {
+    let tags_text: String = row.get("tags");
+    let tags: Vec<String> =
+        serde_json::from_str(&tags_text).map_err(|e| map_err("notification tags JSON", e))?;
+    let actions_text: String = row.get("actions");
+    let actions: Vec<Value> =
+        serde_json::from_str(&actions_text).map_err(|e| map_err("notification actions JSON", e))?;
+    Ok(NotificationRecord {
+        id: row.get("id"),
+        dedupe_key: row.get("dedupe_key"),
+        session_id: row.get("session_id"),
+        interaction_id: row.get("interaction_id"),
+        kind: row.get("kind"),
+        title: row.get("title"),
+        body: row.get("body"),
+        priority: NotificationPriority::parse_u8(row.get::<i64, _>("priority") as u8),
+        tags,
+        click_url: row.get("click_url"),
+        actions,
+        status: NotificationDeliveryStatus::parse(&row.get::<String, _>("status")),
+        attempts: row.get::<i64, _>("attempts") as u32,
+        created_at: row.get::<i64, _>("created_at") as u64,
+        updated_at: row.get::<i64, _>("updated_at") as u64,
+        sent_at: row.get::<Option<i64>, _>("sent_at").map(|v| v as u64),
+        error: row.get("error"),
+        reason: row.get("reason"),
     })
 }
 
@@ -641,6 +677,176 @@ impl SqliteStore {
             .execute(&self.pool)
             .await
             .map_err(|e| map_err("prune events", e))?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn load_app_setting(&self, key: &str) -> Result<Option<String>, String> {
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| map_err("load app setting", e))?;
+        Ok(value)
+    }
+
+    pub async fn save_app_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        sqlx::query(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(crate::state::now_ms() as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_err("save app setting", e))?;
+        Ok(())
+    }
+
+    pub async fn load_session_notification_prefs(
+        &self,
+    ) -> Result<Vec<SessionNotificationPrefs>, String> {
+        let rows = sqlx::query(
+            "SELECT session_id, muted, reminders_enabled FROM session_notification_prefs",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_err("load session notification prefs", e))?;
+        Ok(rows
+            .iter()
+            .map(|row| SessionNotificationPrefs {
+                session_id: row.get("session_id"),
+                muted: row.get::<i64, _>("muted") != 0,
+                reminders_enabled: row.get::<i64, _>("reminders_enabled") != 0,
+            })
+            .collect())
+    }
+
+    pub async fn save_session_notification_prefs(
+        &self,
+        prefs: &SessionNotificationPrefs,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "INSERT INTO session_notification_prefs (session_id, muted, reminders_enabled, updated_at) \
+             VALUES (?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET muted=excluded.muted, \
+             reminders_enabled=excluded.reminders_enabled, updated_at=excluded.updated_at",
+        )
+        .bind(&prefs.session_id)
+        .bind(if prefs.muted { 1i64 } else { 0i64 })
+        .bind(if prefs.reminders_enabled { 1i64 } else { 0i64 })
+        .bind(crate::state::now_ms() as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_err("save session notification prefs", e))?;
+        Ok(())
+    }
+
+    pub async fn insert_notification(
+        &self,
+        record: &NotificationRecord,
+    ) -> Result<Option<i64>, String> {
+        let tags = serde_json::to_string(&record.tags).map_err(|e| map_err("serialize tags", e))?;
+        let actions =
+            serde_json::to_string(&record.actions).map_err(|e| map_err("serialize actions", e))?;
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO notification_outbox (dedupe_key, session_id, interaction_id, kind, \
+             title, body, priority, tags, click_url, actions, status, attempts, created_at, \
+             updated_at, sent_at, error, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&record.dedupe_key)
+        .bind(&record.session_id)
+        .bind(&record.interaction_id)
+        .bind(&record.kind)
+        .bind(&record.title)
+        .bind(&record.body)
+        .bind(record.priority.as_u8() as i64)
+        .bind(tags)
+        .bind(&record.click_url)
+        .bind(actions)
+        .bind(record.status.as_str())
+        .bind(record.attempts as i64)
+        .bind(record.created_at as i64)
+        .bind(record.updated_at as i64)
+        .bind(record.sent_at.map(|v| v as i64))
+        .bind(&record.error)
+        .bind(&record.reason)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_err("insert notification", e))?;
+        if result.rows_affected() == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(result.last_insert_rowid()))
+        }
+    }
+
+    pub async fn update_notification(&self, record: &NotificationRecord) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE notification_outbox SET status = ?, attempts = ?, updated_at = ?, sent_at = ?, \
+             error = ?, reason = ? WHERE id = ?",
+        )
+        .bind(record.status.as_str())
+        .bind(record.attempts as i64)
+        .bind(record.updated_at as i64)
+        .bind(record.sent_at.map(|v| v as i64))
+        .bind(&record.error)
+        .bind(&record.reason)
+        .bind(record.id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_err("update notification", e))?;
+        Ok(())
+    }
+
+    pub async fn get_notification(&self, id: i64) -> Result<Option<NotificationRecord>, String> {
+        let row = sqlx::query(
+            "SELECT id, dedupe_key, session_id, interaction_id, kind, title, body, priority, tags, \
+             click_url, actions, status, attempts, created_at, updated_at, sent_at, error, reason \
+             FROM notification_outbox WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_err("get notification", e))?;
+        row.as_ref().map(notification_from_row).transpose()
+    }
+
+    pub async fn list_notifications(&self, limit: i64) -> Result<Vec<NotificationRecord>, String> {
+        let rows = sqlx::query(
+            "SELECT id, dedupe_key, session_id, interaction_id, kind, title, body, priority, tags, \
+             click_url, actions, status, attempts, created_at, updated_at, sent_at, error, reason \
+             FROM notification_outbox ORDER BY id DESC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_err("list notifications", e))?;
+        rows.iter().map(notification_from_row).collect()
+    }
+
+    pub async fn pending_notifications(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<NotificationRecord>, String> {
+        let rows = sqlx::query(
+            "SELECT id, dedupe_key, session_id, interaction_id, kind, title, body, priority, tags, \
+             click_url, actions, status, attempts, created_at, updated_at, sent_at, error, reason \
+             FROM notification_outbox WHERE status = 'PENDING' ORDER BY id ASC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_err("pending notifications", e))?;
+        rows.iter().map(notification_from_row).collect()
+    }
+
+    pub async fn prune_notifications(&self, before_ms: u64) -> Result<u64, String> {
+        let result = sqlx::query("DELETE FROM notification_outbox WHERE created_at < ?")
+            .bind(before_ms as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| map_err("prune notifications", e))?;
         Ok(result.rows_affected())
     }
 }

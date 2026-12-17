@@ -6,7 +6,7 @@
 
 use crc_backend::{
     build_local_router, build_remote_router, expire_interactions, load_config,
-    open_persistent_state,
+    open_persistent_state_with_notifications,
 };
 use std::net::SocketAddr;
 use std::path::Path;
@@ -80,9 +80,10 @@ async fn main() {
     );
 
     let config = effective.config.clone();
-    let (state, _rx) = match open_persistent_state(
+    let (state, _rx) = match open_persistent_state_with_notifications(
         config.clone(),
         effective.submitter,
+        effective.notifier,
         &effective.database_path,
     )
     .await

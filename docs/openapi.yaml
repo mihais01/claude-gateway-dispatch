@@ -26,6 +26,7 @@ tags:
   - name: Events
   - name: Devices
   - name: Audit
+  - name: Notifications
   - name: Local
 paths:
   /api/v1/health:
@@ -577,6 +578,145 @@ paths:
                       $ref: "#/components/schemas/AuditEntry"
         "401":
           $ref: "#/components/responses/Unauthorized"
+  /api/v1/notifications:
+    get:
+      tags: [Notifications]
+      summary: List recent notification outbox entries
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          description: Notifications newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [notifications]
+                properties:
+                  notifications:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/NotificationRecord"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/notifications/settings:
+    get:
+      tags: [Notifications]
+      summary: Get notification provider status and delivery settings
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Notification settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationSettingsResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    put:
+      tags: [Notifications]
+      summary: Update notification delivery settings
+      description: Partial updates are supported. Quiet-hours minutes are 0..1439; permission_reminder_ms is 0..3600000 (0 disables reminders). Provider credentials are configured only on the workstation, never through this API.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NotificationSettingsUpdate"
+      responses:
+        "200":
+          description: Updated settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationSettingsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/notifications/test:
+    post:
+      tags: [Notifications]
+      summary: Send a test notification through the configured provider
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Test notification delivered
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, notification]
+                properties:
+                  ok:
+                    type: boolean
+                  notification:
+                    $ref: "#/components/schemas/NotificationRecord"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Notification provider is not configured on the workstation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          description: Provider delivery failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/sessions/{id}/notifications:
+    put:
+      tags: [Notifications]
+      summary: Set per-session notification preferences
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SessionNotificationUpdate"
+      responses:
+        "200":
+          description: Session notification preferences
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session]
+                properties:
+                  session:
+                    $ref: "#/components/schemas/SessionNotificationPrefs"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
 components:
   securitySchemes:
     bearerAuth:
@@ -1011,3 +1151,174 @@ components:
                   enum: [allow, deny]
                 message:
                   type: string
+    NotificationSettings:
+      type: object
+      required:
+        - enabled
+        - privacy_safe_content
+        - include_project_name
+        - quiet_hours_enabled
+        - quiet_hours_start_minutes
+        - quiet_hours_end_minutes
+        - quiet_hours_bypass_urgent
+        - permission_reminder_ms
+      properties:
+        enabled:
+          type: boolean
+        privacy_safe_content:
+          type: boolean
+        include_project_name:
+          type: boolean
+        quiet_hours_enabled:
+          type: boolean
+        quiet_hours_start_minutes:
+          type: integer
+          minimum: 0
+          maximum: 1439
+        quiet_hours_end_minutes:
+          type: integer
+          minimum: 0
+          maximum: 1439
+        quiet_hours_bypass_urgent:
+          type: boolean
+        permission_reminder_ms:
+          type: integer
+          minimum: 0
+          maximum: 3600000
+    NotificationSettingsUpdate:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        privacy_safe_content:
+          type: boolean
+        include_project_name:
+          type: boolean
+        quiet_hours_enabled:
+          type: boolean
+        quiet_hours_start_minutes:
+          type: integer
+          minimum: 0
+          maximum: 1439
+        quiet_hours_end_minutes:
+          type: integer
+          minimum: 0
+          maximum: 1439
+        quiet_hours_bypass_urgent:
+          type: boolean
+        permission_reminder_ms:
+          type: integer
+          minimum: 0
+          maximum: 3600000
+    NotificationSettingsResponse:
+      type: object
+      required: [provider, provider_configured, enabled, settings, sessions]
+      properties:
+        provider:
+          type: string
+          example: ntfy
+        provider_configured:
+          type: boolean
+        enabled:
+          type: boolean
+          description: Effective state (settings enabled AND provider configured)
+        settings:
+          $ref: "#/components/schemas/NotificationSettings"
+        sessions:
+          type: array
+          items:
+            $ref: "#/components/schemas/SessionNotificationPrefs"
+    SessionNotificationPrefs:
+      type: object
+      required: [session_id, muted, reminders_enabled]
+      properties:
+        session_id:
+          type: string
+        muted:
+          type: boolean
+        reminders_enabled:
+          type: boolean
+    SessionNotificationUpdate:
+      type: object
+      required: [muted]
+      properties:
+        muted:
+          type: boolean
+        reminders_enabled:
+          type: boolean
+          default: true
+    NotificationPriority:
+      type: string
+      enum: [MIN, LOW, DEFAULT, HIGH, URGENT]
+    NotificationDeliveryStatus:
+      type: string
+      enum: [PENDING, SENT, FAILED, SUPPRESSED]
+    NotificationRecord:
+      type: object
+      required:
+        - id
+        - dedupe_key
+        - kind
+        - title
+        - body
+        - priority
+        - tags
+        - actions
+        - status
+        - attempts
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: integer
+          format: int64
+        dedupe_key:
+          type: string
+        session_id:
+          type: string
+          nullable: true
+        interaction_id:
+          type: string
+          nullable: true
+        kind:
+          type: string
+          example: permission_required
+        title:
+          type: string
+        body:
+          type: string
+        priority:
+          $ref: "#/components/schemas/NotificationPriority"
+        tags:
+          type: array
+          items:
+            type: string
+        click_url:
+          type: string
+          nullable: true
+          description: Deep link such as claude-remote-control://session/<id>?interaction=<id>; carries no authority.
+        actions:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        status:
+          $ref: "#/components/schemas/NotificationDeliveryStatus"
+        attempts:
+          type: integer
+        created_at:
+          type: integer
+          format: int64
+        updated_at:
+          type: integer
+          format: int64
+        sent_at:
+          type: integer
+          format: int64
+          nullable: true
+        error:
+          type: string
+          nullable: true
+        reason:
+          type: string
+          nullable: true

@@ -4,6 +4,7 @@ use crate::interactions::{
     await_interaction_decision, permission_hook_payload, register_interaction,
 };
 use crate::model::*;
+use crate::notifications::{notify_for_event, notify_permission_requested};
 use crate::prompts::confirm_prompt_from_hook;
 use crate::state::*;
 use axum::{
@@ -303,7 +304,12 @@ pub(crate) async fn ingest_hook(
                     } else {
                         preview(message, 140)
                     };
-                    detail = Some(json!({ "last_assistant_message": message }));
+                    detail = Some(json!({
+                        "last_assistant_message": message,
+                        "stop_hook_active": payload.get("stop_hook_active").cloned(),
+                        "background_tasks": payload.get("background_tasks").cloned(),
+                        "session_crons": payload.get("session_crons").cloned(),
+                    }));
                 }
                 "StopFailure" => {
                     let error = str_field(&payload, "error")
@@ -317,13 +323,20 @@ pub(crate) async fn ingest_hook(
                     detail = Some(json!({ "error": error }));
                 }
                 "TaskCompleted" => {
-                    let task = payload
-                        .get("task")
-                        .and_then(|t| t.get("subject"))
-                        .and_then(Value::as_str)
+                    let task = str_field(&payload, "task_subject")
+                        .or_else(|| {
+                            payload
+                                .get("task")
+                                .and_then(|t| t.get("subject"))
+                                .and_then(Value::as_str)
+                        })
                         .unwrap_or("Task completed");
                     kind = "TaskCompleted".into();
                     summary = preview(task, 140);
+                    detail = Some(json!({
+                        "task_id": str_field(&payload, "task_id"),
+                        "task_subject": task,
+                    }));
                 }
                 "SubagentStart" => {
                     let agent = str_field(&payload, "agent_type").unwrap_or("subagent");
@@ -378,11 +391,14 @@ pub(crate) async fn ingest_hook(
     if let Some(interaction) = new_interaction {
         let interaction_id = interaction.id.clone();
         let expires_at = interaction.expires_at;
+        let interaction_for_notify = interaction.clone();
         let rx = register_interaction(&state, interaction).await;
         state.publish_event(event).await;
         if let Some(key) = dedupe_key.as_deref() {
             state.hook_dedupe_record(key, seq).await;
         }
+        notify_permission_requested(&state, session_snapshot.as_ref(), &interaction_for_notify)
+            .await;
         if wait_requested {
             match await_interaction_decision(&state, &interaction_id, expires_at, rx).await {
                 Some(decision) => {
@@ -403,10 +419,12 @@ pub(crate) async fn ingest_hook(
                 .into_response()
         }
     } else {
+        let event_for_notify = event.clone();
         state.publish_event(event).await;
         if let Some(key) = dedupe_key.as_deref() {
             state.hook_dedupe_record(key, seq).await;
         }
+        notify_for_event(&state, &event_for_notify).await;
         if let Some((prompt_text, prompt_id)) = prompt_for_confirmation {
             confirm_prompt_from_hook(&state, &session_id, &prompt_text, prompt_id.as_deref()).await;
         }
