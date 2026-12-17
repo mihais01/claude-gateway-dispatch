@@ -1,6 +1,6 @@
 # ADR 0002: Windows UI Automation access and conversation data strategy
 
-- **Status:** Accepted (selector mapping and locked/minimized probes pending)
+- **Status:** Accepted (Step 7: transcript-metadata mapping, unique target verification, non-active selection, version self-check, serialization, and locked/minimized detection implemented; live selection/locked/minimized probes pending)
 - **Date:** 2026-12-16
 - **Decision owners:** Windows integration, Architecture
 

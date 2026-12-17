@@ -24,8 +24,8 @@ The backend creates data/log directories as needed. Config file lookup order: `-
 
 | Key | Default | Meaning |
 |---|---|---|
-| `bind_local` | `127.0.0.1:8787` | Local listener address (dashboard, hooks, pairing challenges, local admin). Keep loopback. |
-| `bind_remote` | unset | Optional private-interface listener (e.g. Tailscale address). Requires device auth. Never bind a public interface. |
+| `bind_local` | `127.0.0.1:8787` | Local listener address (dashboard, hooks, pairing challenges, local admin). Must be a loopback IP:port (`127.0.0.0/8` or `::1`); non-loopback/hostname values are rejected at startup. |
+| `bind_remote` | unset | Optional private-interface listener (e.g. Tailscale address). Must be a specific IP:port (wildcard `0.0.0.0`/`[::]` rejected). Requires device auth. Never bind a public interface. |
 | `data_dir` | OS data dir | Directory for the database and runtime data. |
 | `log_dir` | OS log dir | Directory for rolling log files. |
 | `database_path` | `<data_dir>/claude-remote-control.sqlite3` | SQLite file path; relative values resolve against `data_dir`. |
@@ -52,7 +52,7 @@ The backend creates data/log directories as needed. Config file lookup order: `-
 | `notification_include_project_name` | `false` | Default for including project names in notification text. |
 | `notification_quiet_hours_bypass_urgent` | `true` | Default for allowing urgent permission reminders during quiet hours. |
 | `notification_max_attempts` | `3` | Delivery attempts before an outbox row becomes `FAILED` (`1..10`). |
-| `notification_retry_base_ms` | `1000` | Base delay for delivery retry backoff. |
+| `notification_retry_base_ms` | `1000` | Base delay for exponential delivery retry backoff (capped at 10 s per wait). |
 
 ## Environment overrides
 
@@ -90,7 +90,9 @@ The backend creates data/log directories as needed. Config file lookup order: `-
 | `CRC_NOTIFICATION_MAX_ATTEMPTS` | `notification_max_attempts` |
 | `CRC_NOTIFICATION_RETRY_BASE_MS` | `notification_retry_base_ms` |
 
-Hook relay (`crc-hook`) environment: `CRC_BACKEND_URL` (default `http://127.0.0.1:8787`), `CRC_HOOK_INTERACTIVE=0` to disable blocking permission waits, `CRC_INTERACTION_TIMEOUT_MS` (must exceed backend `interaction_ttl_ms` for clean expiry responses), `CRC_HOOK_DEBUG=1`.
+Hook relay (`crc-hook`) environment: `CRC_BACKEND_URL` (default `http://127.0.0.1:8787`), `CRC_HOOK_INTERACTIVE=0` to disable blocking permission/question/plan waits, `CRC_INTERACTION_TIMEOUT_MS` (must exceed backend `interaction_ttl_ms` for clean expiry responses), `CRC_HOOK_DEBUG=1`.
+
+Browser requests carrying an `Origin` header must match the request `Host` on both listeners (cross-origin returns `403 forbidden_origin`); native/mobile/curl clients without `Origin` are unaffected. Dependency policy (`cargo deny`) is documented in [DEPENDENCIES.md](DEPENDENCIES.md).
 
 ## Database and retention
 

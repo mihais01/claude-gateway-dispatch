@@ -1,4 +1,4 @@
-# Architecture (Step 6)
+# Architecture (Step 7)
 
 Claude Remote Control is a self-hosted bridge between Claude Code running inside the official Claude Desktop app and a paired remote client (web dashboard and Flutter Android app) over a private network.
 
@@ -39,13 +39,13 @@ Windows workstation (interactive user session)
 | `interactions.rs` | Pending permission lifecycle: register, waiters, expiry, resolve/respond validation, hook response builders, audit. |
 | `auth.rs` | Pairing challenges, pairing completion, Bearer/cookie auth middleware, rate limiting, device administration, revocation + audit. |
 | `prompts.rs` | Prompt API, idempotency, delivery state machine, submitter trait, hook confirmation, timeout-to-uncertain. |
-| `automation.rs` | External command submitter protocol (`crc-uia`), bounded execution/parsing. |
+| `automation.rs` | External command submitter protocol (`crc-uia`), serialized in-process lock, bounded execution/parsing, nonzero-exit/timeout handling. |
 | `notifications.rs` | Notification provider trait + `NtfyProvider`/no-op, privacy-safe message formatting, dedupe/outbox, quiet hours, permission reminders, retries, deep-link builder, settings/session-preference/test handlers. |
 | `api.rs` | REST read APIs, health/database check, SSE/WebSocket streams with resumable cursors, audit listing. |
 | `config.rs` | Defaults, TOML parsing (`deny_unknown_fields`), env overrides, OS directory resolution. |
 | `main.rs` | Startup order, tracing (stdout + daily files), listeners, tickers, graceful shutdown, pool close. |
 | `crates/claude-hooks` | Native hook relay: fast non-blocking forwarding; blocking `PermissionRequest` decision relay with fail-safe local fallback. |
-| `crates/windows-automation` | `crc-uia` UIA helper: active-session verification, draft protection, composer `ValuePattern`, `Send` invoke, `inspect`. |
+| `crates/windows-automation` | `crc-uia` UIA helper: version/selector self-check, transcript-metadata session mapping, unique process/window/main-document scoping, active and unique non-active sidebar session selection, locked/minimized refusal, named-mutex serialization, draft protection, composer `ValuePattern`, `Send` invoke, revalidation, `inspect`/`resolve-session`. |
 
 ## Event model and cursors
 
@@ -59,6 +59,7 @@ Windows workstation (interactive user session)
 See ADR 0001 (hook interaction protocol), ADR 0002 (UIA/transcripts), ADR 0003 (pairing, interaction binding, prompt delivery).
 
 - **Permission:** hook → `POST /hooks/ingest?wait=1` → backend creates `Interaction`, persists it, emits `PermissionRequested`, waits on a `watch` channel until response/expiry → exact allow/deny JSON or 204 fallback. Remote decision is bound to interaction ID + session ID + pending status + unexpired deadline.
+- **Questions and plans:** `crc-hook` blocks `PreToolUse` only for exact `AskUserQuestion`/`ExitPlanMode`; backend creates `question`/`plan` interactions, waits for `answer`+`answers` or `approve`/`reject`, and returns exact `PreToolUse` JSON (`allow` + `updatedInput` echo/answers, or `deny` + reason). No `updatedPermissions` is ever emitted. Session advance/stop/end expires pending interactions (hook falls back 204).
 - **Prompt:** `POST /sessions/{id}/prompts` → persisted `QUEUED` → async task `SENDING` → `CommandPromptSubmitter` invokes `crc-uia` with prompt on stdin → `SUBMITTED` → `UserPromptSubmit` hook matches text and sets `CONFIRMED`; timeout or adapter uncertainty sets `DELIVERY_UNCERTAIN`. Idempotency via `(session_id, client_request_id)` unique index.
 
 ## Notification flow
@@ -78,8 +79,8 @@ See ADR 0005 and [NOTIFICATIONS.md](NOTIFICATIONS.md).
 
 ## Trust boundaries and deployment
 
-- Local listener is loopback trust, intended for hooks and local administration. Hook ingest additionally verifies a loopback peer address.
-- Remote listener requires a paired device credential; hook ingest and pairing-challenge creation are not exposed there. Keep it bound to a private interface (Tailscale); no port forwarding or Funnel.
-- `crc-uia` runs in the interactive user session; backend and helper communicate via args/stdin/stdout with bounded timeout. UIA fails closed on mismatch, drafts, or missing controls.
+- Local listener is loopback trust, intended for hooks and local administration. Configuration rejects non-loopback `bind_local`; hook ingest additionally verifies a loopback peer address.
+- Remote listener requires a paired device credential; hook ingest and pairing-challenge creation are not exposed there. Keep it bound to a private interface (Tailscale); no port forwarding or Funnel; `bind_remote` rejects wildcard addresses. Browser requests with `Origin` must match `Host` on both listeners.
+- `crc-uia` runs in the interactive user session; backend and helper communicate via args/stdin/stdout with bounded timeout. UIA fails closed on locked/minimized/hidden desktops, unsupported Desktop versions, ambiguous controls, target/identity mismatch, read errors, or drafts; mutating commands are serialized by a named mutex and backend mutex.
 - Notification provider is the only outbound network call besides local listeners: it targets the configured ntfy base URL with workstation-held credentials and sends privacy-safe text by default. Notifications are not an authorization channel.
 - Installer/startup registration, Desktop-session hardening, and production hardening are later steps.

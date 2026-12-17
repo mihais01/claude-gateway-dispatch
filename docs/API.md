@@ -4,12 +4,13 @@ The machine-readable contract is [docs/openapi.yaml](openapi.yaml), enforced by 
 
 ## Listeners and authentication
 
-- **Local listener** (default `127.0.0.1:8787`): local dashboard, local admin APIs, pairing challenge creation (`POST /api/v1/pairing/challenges`), and hook ingestion (`POST /api/v1/hooks/ingest`). Hook ingest also requires a loopback peer address. Local calls do not need device credentials.
-- **Remote listener** (private interface, e.g. Tailscale address): public `GET /`, `GET /api/v1/health`, `POST /api/v1/pair/complete`. Every other `/api/v1/*` endpoint requires a paired device credential:
+- **Local listener** (default `127.0.0.1:8787`, configuration requires a loopback IP:port): local dashboard, local admin APIs, pairing challenge creation (`POST /api/v1/pairing/challenges`), and hook ingestion (`POST /api/v1/hooks/ingest`). Hook ingest also requires a loopback peer address. Local calls do not need device credentials.
+- **Remote listener** (private interface, e.g. Tailscale address; `bind_remote` must be a specific address, not `0.0.0.0`/`[::]`): public `GET /`, `GET /api/v1/health`, `POST /api/v1/pair/complete`. Every other `/api/v1/*` endpoint requires a paired device credential:
   - `Authorization: Bearer <token>` (token returned once by pairing), or
   - `crc_device_token=<token>` HttpOnly `SameSite=Strict` cookie (set by pairing; used by the web dashboard, EventSource, and browser WebSocket).
 - Unauthenticated remote API calls return `401 {"error":"unauthorized"}`.
 - Hook ingestion and pairing challenge creation are not routed on the remote listener.
+- Browser requests carrying an `Origin` header are accepted only when the origin's authority matches the `Host` header; cross-origin requests return `403 {"error":"forbidden_origin"}`. Native clients (no `Origin`) are unaffected.
 
 ## Pairing flow
 
@@ -60,20 +61,29 @@ Lagged subscribers receive `event: resync`; device revocation ends the stream.
 
 The server sends `{"type":"ping"}` every 15 seconds and replies `{"type":"pong"}` to client `{"type":"ping"}`. On revocation it sends `{"type":"revoked"}` and closes.
 
-## Permission interactions
+## Interactions (permissions, questions, plan approval)
 
-Hook path (local only): `POST /api/v1/hooks/ingest?wait=1` with a Claude Code `PermissionRequest` payload blocks until resolved or expired. If resolved, the response body is the exact hook decision JSON (`allow`, or `deny` with message); if expired, the response is `204` with no body so Claude Code falls back to its local prompt. Duplicate hook payloads carrying `prompt_id`/`tool_use_id` return `{"ok":true,"duplicate":true,"seq":...}` without reapplying state.
+Hook path (local only): `POST /api/v1/hooks/ingest?wait=1` blocks until the interaction is resolved, expires, or the session advances/stops/ends. Interactive hooks:
+
+- `PermissionRequest` -> interaction kind `permission`.
+- `PreToolUse` with `tool_name` `AskUserQuestion` (valid `questions` array) -> interaction kind `question`, session state `WAITING_FOR_USER_INPUT`.
+- `PreToolUse` with `tool_name` `ExitPlanMode` -> interaction kind `plan`, session state `WAITING_FOR_PLAN_APPROVAL`.
+
+If resolved, the response body is the exact hook JSON for that event; if expired/cancelled, the response is `204` with no body so Claude Code falls back to its local flow. Duplicate hook payloads carrying `prompt_id`/`tool_use_id` return `{"ok":true,"duplicate":true,"seq":...}` without reapplying state. Hook field validation rejects oversized or control-character `session_id` (>128), `hook_event_name` (>64), `cwd`/`transcript_path` (>4096), and non-identifier `tool_name` (>128 or chars outside `[A-Za-z0-9_.:-]`) with `400`.
 
 Remote decision: `POST /api/v1/interactions/{id}/respond`
 
 ```json
 {"action": "approve", "session_id": "<session-id>"}
 {"action": "reject", "session_id": "<session-id>", "message": "Not on this branch"}
+{"action": "answer", "session_id": "<session-id>", "answers": {"Which framework?": "React", "Pick features": "Tests, Docs"}}
 ```
 
-- `approve` cannot include `message`; approval returns only `decision.behavior: "allow"` (no `updatedInput`, no `updatedPermissions`).
-- Wrong session -> `403`; non-pending duplicate -> `409`; expired -> `410`.
-- Expiry is enforced by waiter timeout, request checks, list/get, and a background ticker.
+- Permission interactions: `approve` returns only `decision.behavior: "allow"` (no `updatedInput`, no `updatedPermissions`); `reject` returns `deny` with the optional message. `message` is forbidden on approve; `answers` is forbidden.
+- Question interactions: only `action: "answer"` with `answers` is accepted. Keys must exactly match the stored `questions[].question` values; values are non-empty strings (or string arrays, normalized by joining with `", "`), up to 50 questions / 4000 characters per answer. The hook response is `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{...original tool_input fields unchanged, "answers": {...}}}}`.
+- Plan interactions: `approve` returns `PreToolUse` `permissionDecision: "allow"` with `updatedInput` echoing the original `tool_input`; `reject` returns `permissionDecision: "deny"` with `permissionDecisionReason` (message or default). `updatedPermissions` is never added.
+- Wrong session -> `403`; non-pending duplicate -> `409`; expired -> `410`. Incompatible action/message/answers for the interaction kind -> `400`.
+- Expiry is enforced by waiter timeout, request checks, list/get, and a background ticker. Pending interactions are expired when `UserPromptSubmit`/`Stop`/`StopFailure`/`SessionEnd` advances or ends the session, so late approval returns `410` and the waiting hook gets `204`.
 - If the backend restarts, persisted pending interactions become `EXPIRED` with an `interaction.expired_on_recovery` audit entry (the original hook connection is gone).
 
 ## Prompts
@@ -91,7 +101,7 @@ Remote decision: `POST /api/v1/interactions/{id}/respond`
 - Confirmation comes from a matching `UserPromptSubmit` hook. No confirmation within `prompt_confirm_timeout_ms` (default 15 s) marks the prompt `DELIVERY_UNCERTAIN`; uncertain prompts are never auto-resent.
 - On backend restart, any non-terminal prompt becomes `DELIVERY_UNCERTAIN` with the reason `backend restarted before delivery was confirmed`.
 - `GET /api/v1/sessions/{id}/prompts` and `GET /api/v1/prompts/{id}` return status.
-- Delivery to Claude Desktop uses `crc-uia` (active session title/project verification, draft preservation). See ADR 0003 for constraints.
+- Delivery to Claude Desktop uses `crc-uia` under a serialized UI lock. The helper resolves the Desktop title from `<session-id>/custom-title.json` or transcript `custom-title` rows for the target `session_id` (hook-derived titles are only a fallback for an already-active session), verifies the unique Claude Desktop process/window, main app document (`<title> - Claude Code`), session header/folder/composer, and can select a unique matching non-active sidebar session under the matching project folder before revalidating and submitting. Locked workstations, minimized/hidden windows, unsupported Desktop versions, ambiguous controls/titles, and read failures fail closed; drafts are never overwritten. Diagnostics: `crc-uia self-check`, `crc-uia inspect`, `crc-uia resolve-session`, `crc-uia select-session`. See ADR 0002/0005/0006 for constraints.
 
 ## Notifications
 

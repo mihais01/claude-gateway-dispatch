@@ -1,6 +1,6 @@
 # ADR 0001: Hook interaction protocol for permissions, questions, and plan approval
 
-- **Status:** Accepted (interactive Desktop validation still required)
+- **Status:** Accepted (Step 7: question/plan PreToolUse shapes verified headlessly against bundled 2.1.347/CLI 2.1.332; interactive Desktop UI validation pending)
 - **Date:** 2026-12-16
 - **Decision owners:** Architecture, Claude integration, Security
 
