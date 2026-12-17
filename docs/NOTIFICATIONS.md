@@ -7,7 +7,7 @@ Claude Remote Control sends notifications for permission requests, unresolved-pe
 - **Privacy-safe by default.** Notification text never includes prompts, assistant responses, tool input, commands, file paths, or project names unless you explicitly change settings. A permission notification looks like `Permission needed` / `Claude needs permission to use Bash.`
 - **Notification links carry no authority.** Deep links have the form `claude-remote-control://session/<session-id>?interaction=<interaction-id>`. They only open the Android app to a session (and pending permission screen where applicable). The app must still be paired and authenticated, and it reads current server state. Notification actions cannot approve, reject, answer, or submit a prompt.
 - **Credentials stay on the workstation.** `ntfy_token` (preferred) or `ntfy_username`/`ntfy_password` are read from config/env only, never returned by the API, and never persisted in SQLite. Use a private/authenticated topic; do not use a public topic without auth.
-- **Transport:** the backend posts JSON to `POST {ntfy_url}/{ntfy_topic}`. Use HTTPS (with a valid certificate) or a private-network address reachable from the workstation. Errors strip the URL/topic before logging/persisting.
+- **Transport:** the backend posts JSON to the `ntfy_url` server root with `topic`, `title`, `message`, `priority`, `tags`, and optional `click`/`actions` (ntfy's JSON publish format). Use HTTPS (with a valid certificate) or a private-network address reachable from the workstation. Errors strip the URL/topic before logging/persisting.
 - **Local outbox:** notification metadata and delivery status are stored in SQLite (`notification_outbox`). SQLite is not encrypted at rest in this pre-release build.
 
 ## Configure ntfy and the workstation
@@ -40,11 +40,24 @@ Or via environment variables (see [.env.example](../.env.example)): `CRC_NTFY_UR
 
 ## Receiving notifications on Android
 
-The app itself maintains a foreground WebSocket while open. For alerts while the app is backgrounded or the screen is off, install an ntfy-compatible Android client and subscribe it to the same private authenticated topic; tapping the notification opens the deep link in the paired Claude Remote Control app (the manifest declares the `claude-remote-control` scheme/host/session intent filter).
+The app itself maintains a foreground WebSocket while open. For alerts while the app is backgrounded or the screen is off, install the official ntfy Android client (`io.heckel.ntfy`, open source, from F-Droid, Google Play, or the `binwiederhier/ntfy-android` GitHub releases) and subscribe it to the same private authenticated topic.
 
-Battery implications: persistent background delivery depends on the ntfy client's connection/UnifiedPush distributor and Android battery optimizations for that client; the Claude Remote Control app does not request background location or run a background socket service.
+Setup used and verified against a self-hosted ntfy server:
 
-**Validation status:** backend-to-ntfy delivery, authentication, privacy-safe payloads, priorities/tags/links, and outbox states were verified locally against a temporary authenticated ntfy server. App notification settings sync/test send, per-session prefs, and deep-link parsing/navigation are covered by automated Flutter tests. **Background/screen-off delivery over Tailscale and live click-through launch on a physical Android device are NOT_TESTED** in this environment (no device attached). Because the backend is the notification producer, a powered-off or offline workstation cannot detect or notify about anything; an independent monitor on another always-on device would be needed for that case (not implemented).
+1. Install the ntfy client and allow notifications when prompted.
+2. Accept the battery-optimization exemption when prompted (or enable it in Android settings) so the client's foreground subscription service keeps running with the screen off. Battery impact depends on the client; the Claude Remote Control app itself does not run a background socket service.
+3. In the ntfy client open **Settings → Manage users → Add new user:** enter the service URL (for example `http://<private-host>:2586`), username, and password (the workstation's ntfy subscriber credentials).
+4. On the Subscribed topics screen tap **+**, enter the topic name, enable **Use another server**, enter the same service URL, and subscribe. The topic detail screen should show `<host>:<port>/<topic>`.
+5. Tap a notification to open its `click` deep link, which launches the paired Claude Remote Control app at the session and pending permission. The manifest declares the `claude-remote-control` scheme/host/session intent filter.
+
+The backend must publish to the ntfy server root with `topic` in the JSON body (the provider does this); posting JSON to `/{topic}` makes ntfy treat the body as plain text, so title, priority, tags, and click/actions are lost.
+
+**Validation status:** verified on a OnePlus Open (`CPH2551`, Android 17 / API 37) over Tailscale with a temporary ntfy v2.38.4 server and the official ntfy Android client v1.25.2 (F-Droid release, temporary install, then uninstalled):
+
+- App backgrounded: permission and urgent-reminder notifications appeared in the Android shade with expected title/body/priority channel and action; tapping opened the pending permission screen.
+- Screen off (`mWakefulness=Asleep`): the ntfy foreground service stayed alive, both notifications were posted while asleep, visible on the lock screen, and tapping after unlock opened the pending permission screen.
+- Notification text remained privacy-safe; outbox showed `SENT`. Temporary services, credentials, and client were removed.
+- Still untested: other Android versions/OEM battery policies, UnifiedPush distributors, provider outage against a real server (covered by automated retry tests), and long-duration battery behavior. Because the backend is the notification producer, a powered-off or offline workstation cannot detect or notify about anything; an independent monitor on another always-on device would be needed for that case (not implemented).
 
 ## Operations and troubleshooting
 

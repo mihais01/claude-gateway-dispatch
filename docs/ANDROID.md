@@ -67,11 +67,21 @@ adb install -r mobile/build/app/outputs/flutter-apk/app-release.apk
 - `flutter test` — 38 tests: models/URL/high-risk detection, deep-link parsing/validation, API client and error mapping, controller pairing/reconnect/revocation/dedupe/prompt/draft/multi-workstation/notification sync/test-delivery state, widget flows for pairing, dashboard, permissions (including high-risk confirmation and busy guard), questions, session retries, session notification sheet, settings (including send test), deep-link navigation, offline banner, and syntax highlighting.
 - Tests use a fake HTTP backend, fake realtime transport, in-memory credential/preferences stores, and synthetic payloads; no real device or workstation is required.
 
+### Physical device verification (Step 6)
+
+Verified on a OnePlus Open (`CPH2551`, Android 17 / API 37) connected via ADB and Tailscale against a temporary authenticated ntfy v2.38.4 server and persistent backend:
+
+- Installed the signed release APK, paired with a single-use code, and observed live WebSocket session updates and pending counts.
+- Settings showed `Delivery provider: ntfy` / `Notifications enabled`; `Send test` delivered a parsed notification; privacy-safe, include-project-name, and quiet-hours toggles synced to the backend.
+- Per-session notification sheet toggled mute/reminders; muted turn was recorded `SUPPRESSED session_muted`; disabled reminders were recorded `SUPPRESSED reminders_disabled`.
+- Deep links opened pending permissions from background and after force-stop cold start. Tapping notifications in the shade after the app was backgrounded, and after the screen was off, opened the pending permission screen through the official ntfy client.
+- Approve once resolved interactions and returned exact allow decision JSON to a blocking hook; Reject with explanation persisted `decision_message`; prompt submission showed `FAILED` + `Retry` because no matching Desktop session existed; Unpair revoked the token and returned to pairing.
+
 ## Known limitations (Step 6)
 
 - Full transcript history is not yet shown: the backend exposes session summaries, recent live events, and prompts, but the incremental transcript reader endpoint is a later step. The session screen shows the latest exchange plus live event timeline.
 - Question submissions depend on backend `AskUserQuestion` interaction support, which remains pending interactive Claude Desktop validation.
 - Interrupt and close-session controls are not shown because the backend does not expose those operations yet.
-- **Background push delivery is not built into the app:** the backend publishes to a self-hosted ntfy server; receiving alerts while the app is backgrounded or the screen is off requires an ntfy-compatible Android client subscribed to the same authenticated private topic (or a UnifiedPush distributor + ntfy). In-app WebSocket connection is foreground-only. Background/screen-off delivery over Tailscale has **not** been validated on a physical device in this environment.
-- Deep-link handling (`claude-remote-control://session/...`) is verified by unit/widget tests and the Android manifest intent filter; live on-device launch through the ntfy client's click action has not been exercised.
-- Android UI was verified with widget/unit tests and a signed release build; live on-device installation requires a connected authorized Android device.
+- **Background push delivery is not built into the app:** the backend publishes to a self-hosted ntfy server; receiving alerts while the app is backgrounded or the screen is off requires an ntfy-compatible Android client subscribed to the same authenticated private topic (or a UnifiedPush distributor + ntfy). In-app WebSocket connection is foreground-only. Background and screen-off delivery over Tailscale (including tap-through to the pending permission screen) was verified on a OnePlus Open (CPH2551, Android 17) with the official ntfy Android client v1.25.2, notification permission, and battery-optimization exemption; the app was backgrounded/screen off and notifications appeared in the shade and on the lock screen. Other Android versions, OEM battery policies, and UnifiedPush distributors were not tested; an offline workstation cannot emit alerts.
+- Deep-link handling (`claude-remote-control://session/...`) is verified by unit/widget tests, the Android manifest intent filter, `am start` background/cold-start launches, and live notification tap-through from the ntfy client (including while the screen was off).
+- Android UI was verified with widget/unit tests, a signed release build, and live installation/pairing on one physical device over Tailscale; other devices are untested.
