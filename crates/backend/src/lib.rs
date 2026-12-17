@@ -94,6 +94,7 @@ pub fn build_local_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/devices", get(list_devices))
         .route("/api/v1/devices/{id}", delete(revoke_device))
         .layer(Extension(AuthDevice::local()))
+        .layer(middleware::from_fn(auth::enforce_same_origin))
         .with_state(state)
 }
 
@@ -140,6 +141,7 @@ pub fn build_remote_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/pair/complete", post(pair_complete))
         .merge(protected)
+        .layer(middleware::from_fn(auth::enforce_same_origin))
         .with_state(state)
 }
 

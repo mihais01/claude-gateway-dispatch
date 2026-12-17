@@ -118,6 +118,52 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
+fn forbidden_origin() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "forbidden_origin",
+            "message": "cross-origin requests are not allowed"
+        })),
+    )
+        .into_response()
+}
+
+/// Rejects browser cross-origin requests on both listeners. Requests without an
+/// Origin header (native clients, curl, hook relay) are unaffected. Same-origin
+/// dashboard/API/WebSocket/SSE traffic must match the Host header.
+pub(crate) async fn enforce_same_origin(req: Request, next: Next) -> Response {
+    let Some(origin) = req.headers().get(header::ORIGIN) else {
+        return next.run(req).await;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return forbidden_origin();
+    };
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let Ok(parsed) = reqwest::Url::parse(origin) else {
+        return forbidden_origin();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") || host.is_empty() {
+        return forbidden_origin();
+    }
+    let Some(parsed_host) = parsed.host_str() else {
+        return forbidden_origin();
+    };
+    let authority = match parsed.port() {
+        Some(port) => format!("{parsed_host}:{port}"),
+        None => parsed_host.to_string(),
+    };
+    if !authority.eq_ignore_ascii_case(host) {
+        return forbidden_origin();
+    }
+    next.run(req).await
+}
+
 /// Middleware protecting the remote-facing listener. Local listener uses a fixed
 /// `AuthDevice::local()` extension instead.
 pub(crate) async fn require_auth(
@@ -147,8 +193,15 @@ pub(crate) async fn require_auth(
         )
     };
     if let Some(record) = maybe_persist {
-        if let Err(error) = state.save_device(&record).await {
-            tracing::warn!(error = %error, device_id = %record.id, "failed to persist device last_seen");
+        match state.update_device_last_seen(&record.id, now).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(device_id = %record.id, "device disappeared from persistence; rejecting token");
+                return unauthorized();
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, device_id = %record.id, "failed to persist device last_seen");
+            }
         }
     }
     req.extensions_mut().insert(device);
@@ -170,11 +223,11 @@ async fn pair_rate_limit_retry_after(state: &Arc<AppState>, ip: IpAddr) -> Optio
     let window_ms = state.config.pairing_rate_limit_window_ms;
     let attempt_limit = state.config.pairing_rate_limit_attempts;
     let global_limit = state.config.pairing_global_rate_limit_attempts;
-    if window_ms == 0 || attempt_limit == 0 {
+    if window_ms == 0 || (attempt_limit == 0 && global_limit == 0) {
         return None;
     }
     let mut retry_after_ms = 0u64;
-    {
+    if attempt_limit > 0 {
         let mut failures = state.pair_failures.lock().await;
         if let Some(queue) = failures.get_mut(&ip) {
             prune_failure_window(queue, now, window_ms);
@@ -206,13 +259,17 @@ async fn pair_rate_limit_retry_after(state: &Arc<AppState>, ip: IpAddr) -> Optio
 async fn record_pair_failure(state: &Arc<AppState>, ip: IpAddr) {
     let now = now_ms();
     let window_ms = state.config.pairing_rate_limit_window_ms;
-    {
+    if window_ms == 0 {
+        tracing::warn!(%ip, "pairing attempt failed");
+        return;
+    }
+    if state.config.pairing_rate_limit_attempts > 0 {
         let mut failures = state.pair_failures.lock().await;
         let queue = failures.entry(ip).or_default();
         prune_failure_window(queue, now, window_ms);
         queue.push_back(now);
     }
-    {
+    if state.config.pairing_global_rate_limit_attempts > 0 {
         let mut global = state.pair_global_failures.lock().await;
         prune_failure_window(&mut global, now, window_ms);
         global.push_back(now);
@@ -327,6 +384,9 @@ pub(crate) async fn pair_complete(
     Json(body): Json<PairCompleteBody>,
 ) -> Response {
     let ip = addr.ip();
+    // Serialize pairing completions so concurrent bad-code bursts cannot all
+    // pass the rate-limit check before any failure is recorded.
+    let _pair_guard = state.pair_attempt_lock.lock().await;
     if let Some(retry_after) = pair_rate_limit_retry_after(&state, ip).await {
         state
             .audit(
@@ -402,6 +462,11 @@ pub(crate) async fn pair_complete(
     }
     if let Err(error) = state.delete_pairing(&key).await {
         tracing::error!(error = %error, "failed to delete consumed pairing challenge");
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "persistence_failed",
+            "failed to consume pairing code",
+        );
     }
 
     let token = new_token();
@@ -413,14 +478,6 @@ pub(crate) async fn pair_complete(
         last_seen_at: now,
         token_hash: hash_token(&token),
     };
-    if let Err(error) = state.save_device(&device_record).await {
-        tracing::error!(error = %error, device_id = %device_id, "failed to persist paired device");
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "persistence_failed",
-            "failed to register paired device",
-        );
-    }
     {
         let mut devices = state.devices.write().await;
         if devices.len() >= MAX_ACTIVE_DEVICES {
@@ -429,10 +486,25 @@ pub(crate) async fn pair_complete(
                 .min_by_key(|d| d.created_at)
                 .map(|d| d.id.clone())
             {
+                if let Err(error) = state.delete_device(&oldest).await {
+                    tracing::error!(error = %error, "failed to persist eviction of oldest device");
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "persistence_failed",
+                        "failed to evict oldest paired device",
+                    );
+                }
                 devices.remove(&oldest);
-                let _ = state.delete_device(&oldest).await;
                 let _ = state.revocations.send(oldest);
             }
+        }
+        if let Err(error) = state.save_device(&device_record).await {
+            tracing::error!(error = %error, device_id = %device_id, "failed to persist paired device");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "persistence_failed",
+                "failed to register paired device",
+            );
         }
         devices.insert(device_id.clone(), device_record);
     }
@@ -491,15 +563,38 @@ pub(crate) async fn revoke_device(
             "devices may only revoke themselves unless local",
         );
     }
-    let removed = state.devices.write().await.remove(&id).is_some();
-    if !removed {
+    let removed = state.devices.write().await.remove(&id);
+    let Some(removed_record) = removed else {
         return error_response(
             StatusCode::NOT_FOUND,
             "device_not_found",
             "device not found",
         );
+    };
+    if let Err(error) = state.delete_device(&id).await {
+        tracing::error!(error = %error, device_id = %id, "failed to persist device revocation");
+        state
+            .devices
+            .write()
+            .await
+            .insert(id.clone(), removed_record);
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "persistence_failed",
+            "failed to persist device revocation",
+        );
     }
     let _ = state.revocations.send(id.clone());
+    state
+        .audit(
+            "device.revoked",
+            Some(&device),
+            None,
+            None,
+            None,
+            Some(json!({ "revoked_device_id": id, "local": device.local })),
+        )
+        .await;
     if device.id == id {
         let clear = format!("{DEVICE_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
         let header_value = HeaderValue::from_str(&clear).expect("cookie clear header is ASCII");

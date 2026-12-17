@@ -25,6 +25,7 @@ pub struct PromptSubmissionRequest {
     pub session_id: String,
     pub project: String,
     pub session_title: String,
+    pub transcript_path: String,
     pub prompt: String,
 }
 
@@ -262,20 +263,37 @@ async fn run_prompt_submission(state: Arc<AppState>, prompt_id: String) {
 
     let target = {
         let inner = state.inner.read().await;
-        inner
-            .sessions
-            .get(&sending.session_id)
-            .map(|s| (s.project.clone(), s.title.clone()))
+        inner.sessions.get(&sending.session_id).map(|s| {
+            (
+                s.state,
+                s.project.clone(),
+                s.title.clone(),
+                s.transcript_path.clone(),
+            )
+        })
     };
-    let Some((project, session_title)) = target else {
+    let Some((session_state, project, session_title, transcript_path)) = target else {
         fail_prompt(&state, &prompt_id, "session no longer exists").await;
         return;
     };
+    if matches!(
+        session_state,
+        SessionState::Closed | SessionState::Disconnected
+    ) {
+        fail_prompt(
+            &state,
+            &prompt_id,
+            "session is closed and cannot accept prompts",
+        )
+        .await;
+        return;
+    }
 
     let request = PromptSubmissionRequest {
         session_id: sending.session_id.clone(),
         project,
         session_title,
+        transcript_path,
         prompt: sending.prompt.clone(),
     };
     let outcome = state.submitter.submit(request).await;
@@ -303,7 +321,7 @@ async fn run_prompt_submission(state: Arc<AppState>, prompt_id: String) {
                             record.detail = detail;
                         }
                         record.updated_at = now;
-                        None
+                        Some(record.clone())
                     }
                     _ => None,
                 }
@@ -311,6 +329,11 @@ async fn run_prompt_submission(state: Arc<AppState>, prompt_id: String) {
             if let Some(record) = transitioned {
                 if let Err(error) = state.save_prompt(&record).await {
                     tracing::error!(error = %error, prompt_id = %record.id, "failed to persist submitted prompt");
+                }
+                if record.status == PromptStatus::Confirmed {
+                    // Confirmation raced with the submitter response; the updated
+                    // timestamp/detail was persisted without a duplicate event.
+                    return;
                 }
                 state
                     .audit(
@@ -483,24 +506,23 @@ pub(crate) async fn confirm_prompt_from_hook(
             record.confirmed_at = Some(now);
             record.updated_at = now;
             record.claude_prompt_id = claude_prompt_id.map(str::to_string);
-            Some((
-                record.id.clone(),
-                record.prompt.clone(),
-                record.client_request_id.clone(),
-            ))
+            Some(record.clone())
         } else {
             None
         }
     };
-    if let Some((id, text, client_request_id)) = matched {
+    if let Some(record) = matched {
+        if let Err(error) = state.save_prompt(&record).await {
+            tracing::error!(error = %error, prompt_id = %record.id, "failed to persist confirmed prompt");
+        }
         let _ = state
             .emit(
                 session_id,
                 "PromptConfirmed",
-                format!("Prompt confirmed: {}", preview(&text, 120)),
+                format!("Prompt confirmed: {}", preview(&record.prompt, 120)),
                 Some(json!({
-                    "prompt_id": id,
-                    "client_request_id": client_request_id,
+                    "prompt_id": record.id,
+                    "client_request_id": record.client_request_id,
                     "claude_prompt_id": claude_prompt_id,
                     "status": "CONFIRMED",
                 })),

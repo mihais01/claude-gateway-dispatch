@@ -511,9 +511,9 @@ pub(crate) async fn deliver_notification(state: Arc<AppState>, id: i64) {
                     return;
                 }
                 persist_record(&state, &record).await;
-                let delay = Duration::from_millis(
-                    base_ms.saturating_mul(record.attempts as u64).min(10_000),
-                );
+                let exponent = record.attempts.saturating_sub(1).min(16);
+                let delay =
+                    Duration::from_millis(base_ms.saturating_mul(1u64 << exponent).min(10_000));
                 tokio::time::sleep(delay).await;
             }
         }
@@ -549,6 +549,22 @@ fn permission_click_url(interaction: &Interaction) -> String {
     deep_link_for(&interaction.session_id, Some(&interaction.id))
 }
 
+/// Privacy-safe view of an untrusted hook tool name: only short plain
+/// identifiers are shown; anything unusual is replaced by a generic label.
+fn safe_tool_label(tool_name: &str) -> String {
+    let trimmed = tool_name.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.chars().count() <= 64
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'));
+    if valid {
+        trimmed.to_string()
+    } else {
+        "a tool".to_string()
+    }
+}
+
 pub(crate) async fn notify_permission_requested(
     state: &Arc<AppState>,
     session: Option<&Session>,
@@ -558,11 +574,12 @@ pub(crate) async fn notify_permission_requested(
     let project = session
         .map(|session| session.project.as_str())
         .unwrap_or(interaction.project.as_str());
+    let tool_label = safe_tool_label(&interaction.tool_name);
     let (title, body) = if settings.privacy_safe_content {
         (
             "Permission needed".to_string(),
             with_project(
-                format!("Claude needs permission to use {}.", interaction.tool_name),
+                format!("Claude needs permission to use {tool_label}."),
                 project,
                 &settings,
             ),
@@ -572,10 +589,7 @@ pub(crate) async fn notify_permission_requested(
         (
             "Permission needed".to_string(),
             with_project(
-                format!(
-                    "Claude needs permission to use {}: {}",
-                    interaction.tool_name, detail
-                ),
+                format!("Claude needs permission to use {tool_label}: {detail}"),
                 project,
                 &settings,
             ),
@@ -675,20 +689,17 @@ async fn notify_permission_reminder(state: &Arc<AppState>, interaction_id: &str)
         .as_ref()
         .map(|session| session.project.as_str())
         .unwrap_or(interaction.project.as_str());
+    let tool_label = safe_tool_label(&interaction.tool_name);
     let body = if settings.privacy_safe_content {
         with_project(
-            format!(
-                "A permission request for {} is still waiting for your decision.",
-                interaction.tool_name
-            ),
+            format!("A permission request for {tool_label} is still waiting for your decision."),
             project,
             &settings,
         )
     } else {
         with_project(
             format!(
-                "Permission still waiting for {}: {}",
-                interaction.tool_name,
+                "Permission still waiting for {tool_label}: {}",
                 operation_preview(&interaction)
             ),
             project,
@@ -719,21 +730,36 @@ pub(crate) async fn notify_interaction_expired(state: &Arc<AppState>, interactio
         .as_ref()
         .map(|session| session.project.as_str())
         .unwrap_or(interaction.project.as_str());
-    let body = if settings.privacy_safe_content {
-        with_project(
+    let (title, safe_body, full_body) = match interaction.kind.as_str() {
+        "question" => (
+            "Question request expired",
+            "A question from Claude expired without an answer.".to_string(),
+            format!(
+                "Question request expired: {}",
+                preview(&interaction.summary, 140)
+            ),
+        ),
+        "plan" => (
+            "Plan approval expired",
+            "A plan approval request expired without a decision.".to_string(),
+            format!(
+                "Plan approval expired: {}",
+                preview(&interaction.summary, 140)
+            ),
+        ),
+        _ => (
+            "Permission request expired",
             "A permission request expired without a decision.".to_string(),
-            project,
-            &settings,
-        )
-    } else {
-        with_project(
             format!(
                 "Permission request expired: {}",
                 preview(&interaction.summary, 140)
             ),
-            project,
-            &settings,
-        )
+        ),
+    };
+    let body = if settings.privacy_safe_content {
+        with_project(safe_body, project, &settings)
+    } else {
+        with_project(full_body, project, &settings)
     };
     let _ = enqueue_notification(
         state,
@@ -742,7 +768,7 @@ pub(crate) async fn notify_interaction_expired(state: &Arc<AppState>, interactio
             session_id: Some(interaction.session_id.clone()),
             interaction_id: Some(interaction.id.clone()),
             kind: "interaction_expired".to_string(),
-            title: "Permission request expired".to_string(),
+            title: title.to_string(),
             body,
             priority: NotificationPriority::Default,
             tags: vec!["hourglass".to_string()],
@@ -1313,6 +1339,16 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    fn safe_tool_label_hides_untrusted_text() {
+        assert_eq!(safe_tool_label("Bash"), "Bash");
+        assert_eq!(safe_tool_label("mcp__demo__tool-1"), "mcp__demo__tool-1");
+        assert_eq!(safe_tool_label("secret value with spaces"), "a tool");
+        assert_eq!(safe_tool_label(&"x".repeat(65)), "a tool");
+        assert_eq!(safe_tool_label("Bash\nrm -rf"), "a tool");
+        assert_eq!(safe_tool_label(""), "a tool");
     }
 
     #[test]

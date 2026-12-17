@@ -384,8 +384,8 @@ paths:
   /api/v1/interactions/{id}/respond:
     post:
       tags: [Interactions]
-      summary: Approve or reject a pending permission interaction
-      description: Bound to the exact session and interaction ID. Duplicate responses return 409; expired interactions return 410. Approval returns only decision.behavior="allow" (no persistent permission updates).
+      summary: Resolve a pending permission, question, or plan interaction
+      description: Bound to the exact session and interaction ID. Duplicate responses return 409; expired interactions return 410. Permission approval returns only decision.behavior="allow" (no persistent permission updates). Question interactions require action=answer with an answers object keyed by question text; plan interactions use approve/reject and echo the original plan input on approval. Answers/messages are rejected on incompatible interaction kinds.
       security:
         - bearerAuth: []
         - cookieAuth: []
@@ -980,6 +980,7 @@ components:
           type: string
         kind:
           type: string
+          description: Interaction kind (permission, question, or plan).
           example: permission
         tool_name:
           type: string
@@ -1021,12 +1022,18 @@ components:
       properties:
         action:
           type: string
-          enum: [approve, reject]
+          enum: [approve, reject, answer]
+          description: approve/reject for permission and plan interactions; answer for question interactions.
         session_id:
           type: string
         message:
           type: string
-          description: Optional reject explanation (not allowed for approve).
+          description: Optional reject explanation (not allowed for approve or answer).
+        answers:
+          type: object
+          additionalProperties:
+            type: string
+          description: Question text to answer string mapping; required for answer and only allowed for question interactions.
     PromptStatus:
       type: string
       enum: [QUEUED, SENDING, SUBMITTED, CONFIRMED, FAILED, DELIVERY_UNCERTAIN]

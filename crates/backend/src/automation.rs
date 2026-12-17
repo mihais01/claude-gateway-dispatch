@@ -10,20 +10,26 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::Mutex;
 
 const MAX_DETAIL_CHARS: usize = 500;
 
 pub struct CommandPromptSubmitter {
     command: PathBuf,
     timeout: Duration,
+    lock: Arc<Mutex<()>>,
 }
 
 impl CommandPromptSubmitter {
     pub fn new(command: PathBuf, timeout: Duration) -> Self {
-        Self { command, timeout }
+        Self {
+            command,
+            timeout,
+            lock: Arc::new(Mutex::new(())),
+        }
     }
 
     /// Uses an explicitly configured command, otherwise a sibling `crc-uia` binary.
@@ -44,7 +50,11 @@ impl CommandPromptSubmitter {
             None
         });
         match command {
-            Some(command) => Arc::new(Self { command, timeout }),
+            Some(command) => Arc::new(Self {
+                command,
+                timeout,
+                lock: Arc::new(Mutex::new(())),
+            }),
             None => Arc::new(UnavailablePromptSubmitter),
         }
     }
@@ -69,7 +79,26 @@ impl PromptSubmitter for CommandPromptSubmitter {
         request: PromptSubmissionRequest,
     ) -> Pin<Box<dyn Future<Output = Result<PromptSubmitOutcome, String>> + Send + 'a>> {
         Box::pin(async move {
-            let mut child = Command::new(&self.command)
+            // Serialize UI-mutating adapter invocations in-process; the helper
+            // also takes a named Windows mutex for cross-process safety.
+            let started = Instant::now();
+            let _guard =
+                match tokio::time::timeout(self.timeout, self.lock.lock()).await {
+                    Ok(guard) => guard,
+                    Err(_) => return Err(
+                        "another UI automation operation is in progress; prompt was not submitted"
+                            .to_string(),
+                    ),
+                };
+            let remaining = self.timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(
+                    "timed out waiting for UI automation adapter lock; prompt was not submitted"
+                        .to_string(),
+                );
+            }
+            let mut command = Command::new(&self.command);
+            command
                 .arg("submit-prompt")
                 .arg("--session-id")
                 .arg(&request.session_id)
@@ -77,6 +106,13 @@ impl PromptSubmitter for CommandPromptSubmitter {
                 .arg(&request.project)
                 .arg("--session-title")
                 .arg(&request.session_title)
+                .arg("--select");
+            if !request.transcript_path.trim().is_empty() {
+                command
+                    .arg("--transcript-path")
+                    .arg(&request.transcript_path);
+            }
+            let mut child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -91,7 +127,7 @@ impl PromptSubmitter for CommandPromptSubmitter {
                     .map_err(|e| format!("failed to pass prompt to UI automation adapter: {e}"))?;
             }
 
-            let output = match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
+            let output = match tokio::time::timeout(remaining, child.wait_with_output()).await {
                 Ok(Ok(output)) => output,
                 Ok(Err(error)) => {
                     return Err(format!("UI automation adapter failed: {error}"));
@@ -113,7 +149,15 @@ impl PromptSubmitter for CommandPromptSubmitter {
                     .and_then(Value::as_str)
                     .map(|s| truncate(s, MAX_DETAIL_CHARS));
                 match status {
-                    "submitted" => return Ok(PromptSubmitOutcome::Submitted { detail }),
+                    "submitted" => {
+                        if !output.status.success() {
+                            return Err(format!(
+                                "UI automation adapter exited with {} after reporting submitted",
+                                output.status
+                            ));
+                        }
+                        return Ok(PromptSubmitOutcome::Submitted { detail });
+                    }
                     "uncertain" => {
                         return Ok(PromptSubmitOutcome::Uncertain {
                             detail: detail.unwrap_or_else(|| {

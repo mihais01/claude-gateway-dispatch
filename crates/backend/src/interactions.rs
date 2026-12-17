@@ -78,7 +78,12 @@ async fn clear_session_pending(state: &Arc<AppState>, session_id: &str, interact
             .is_some_and(|p| p.id == interaction_id)
         {
             session.pending_interaction = None;
-            if session.state == SessionState::WaitingForPermission {
+            if matches!(
+                session.state,
+                SessionState::WaitingForPermission
+                    | SessionState::WaitingForUserInput
+                    | SessionState::WaitingForPlanApproval
+            ) {
                 session.state = SessionState::Running;
             }
         }
@@ -113,6 +118,7 @@ pub(crate) async fn expire_interaction(
         InteractionDecision {
             status: InteractionStatus::Expired,
             message: None,
+            answers: None,
         },
     )
     .await;
@@ -130,14 +136,16 @@ pub(crate) async fn expire_interaction(
             Some(json!({ "tool": updated.tool_name, "kind": updated.kind })),
         )
         .await;
+    let expired_label = match updated.kind.as_str() {
+        "question" => "Question request expired",
+        "plan" => "Plan approval expired",
+        _ => "Permission request expired",
+    };
     let _ = state
         .emit(
             &updated.session_id,
             "InteractionExpired",
-            format!(
-                "Permission request expired: {}",
-                preview(&updated.summary, 120)
-            ),
+            format!("{expired_label}: {}", preview(&updated.summary, 120)),
             Some(json!({
                 "interaction_id": updated.id,
                 "kind": updated.kind,
@@ -285,12 +293,149 @@ pub(crate) async fn get_interaction(
     }
 }
 
+const MAX_QUESTION_COUNT: usize = 50;
+const MAX_QUESTION_CHARS: usize = 2000;
+const MAX_ANSWER_CHARS: usize = 4000;
+
+/// Extracts and validates the question keys from an `AskUserQuestion` tool input.
+pub(crate) fn question_prompts(tool_input: &Value) -> Result<Vec<String>, String> {
+    let questions = tool_input
+        .get("questions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "question request must contain a questions array".to_string())?;
+    if questions.is_empty() || questions.len() > MAX_QUESTION_COUNT {
+        return Err("questions must contain between 1 and 50 entries".to_string());
+    }
+    let mut prompts: Vec<String> = Vec::with_capacity(questions.len());
+    for item in questions {
+        let text = item
+            .get("question")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "each question must have text".to_string())?;
+        if text.trim().is_empty() || text.chars().count() > MAX_QUESTION_CHARS {
+            return Err("question text is missing or too long".to_string());
+        }
+        if prompts.iter().any(|existing| existing == text) {
+            return Err("duplicate question text".to_string());
+        }
+        prompts.push(text.to_string());
+    }
+    Ok(prompts)
+}
+
+/// Validates remote question answers against the stored question payload.
+pub(crate) fn validate_question_answers(
+    tool_input: &Value,
+    answers: &Value,
+) -> Result<Value, String> {
+    let prompts = question_prompts(tool_input)?;
+    let map = answers
+        .as_object()
+        .ok_or_else(|| "answers must be an object".to_string())?;
+    if map.len() != prompts.len() {
+        return Err("answers must include exactly one answer per question".to_string());
+    }
+    if map.keys().any(|key| !prompts.contains(key)) {
+        return Err("answers contain an unknown question".to_string());
+    }
+    let mut normalized = serde_json::Map::new();
+    for prompt in &prompts {
+        let answer = map
+            .get(prompt)
+            .ok_or_else(|| "missing answer for question".to_string())?;
+        let text = match answer {
+            Value::String(value) => value.trim().to_string(),
+            Value::Array(items) => {
+                let mut parts: Vec<&str> = Vec::with_capacity(items.len());
+                for item in items {
+                    let part = item
+                        .as_str()
+                        .ok_or_else(|| "answers arrays must contain strings".to_string())?
+                        .trim();
+                    if part.is_empty() {
+                        return Err("answers must not be empty".to_string());
+                    }
+                    parts.push(part);
+                }
+                parts.join(", ")
+            }
+            _ => return Err("answers must be strings or string arrays".to_string()),
+        };
+        if text.is_empty() {
+            return Err("answers must not be empty".to_string());
+        }
+        if text.chars().count() > MAX_ANSWER_CHARS {
+            return Err("answer is too long".to_string());
+        }
+        normalized.insert(prompt.clone(), Value::String(text));
+    }
+    Ok(Value::Object(normalized))
+}
+
+/// Builds the exact PreToolUse hook response for remote AskUserQuestion answers
+/// or ExitPlanMode approval/rejection. Returns `None` for non-PreToolUse kinds.
+pub(crate) fn pre_tool_use_hook_payload(
+    interaction: &Interaction,
+    decision: &InteractionDecision,
+) -> Option<Value> {
+    match interaction.kind.as_str() {
+        "question" => {
+            if decision.status != InteractionStatus::Approved {
+                return None;
+            }
+            let answers = decision.answers.as_ref()?;
+            let mut updated = interaction.tool_input.as_object()?.clone();
+            updated.insert("answers".to_string(), answers.clone());
+            Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                    "updatedInput": Value::Object(updated),
+                }
+            }))
+        }
+        "plan" => match decision.status {
+            InteractionStatus::Approved => {
+                if !interaction.tool_input.is_object() {
+                    return None;
+                }
+                Some(json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "allow",
+                        "updatedInput": interaction.tool_input,
+                    }
+                }))
+            }
+            InteractionStatus::Rejected => {
+                let message = decision
+                    .message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|message| !message.is_empty())
+                    .unwrap_or(DEFAULT_DENY_MESSAGE);
+                Some(json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": message,
+                    }
+                }))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct RespondBody {
     pub action: String,
     pub session_id: String,
     #[serde(default)]
     pub message: Option<String>,
+    #[serde(default)]
+    pub answers: Option<Value>,
 }
 
 pub(crate) async fn respond_interaction(
@@ -300,28 +445,17 @@ pub(crate) async fn respond_interaction(
     Json(body): Json<RespondBody>,
 ) -> Response {
     let action = body.action.trim().to_ascii_lowercase();
-    let desired_status = match action.as_str() {
-        "approve" => InteractionStatus::Approved,
-        "reject" => InteractionStatus::Rejected,
-        _ => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_action",
-                "action must be approve or reject",
-            )
-        }
-    };
+    if !matches!(action.as_str(), "approve" | "reject" | "answer") {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_action",
+            "action must be approve, reject, or answer",
+        );
+    }
     let message = match normalize_reject_message(body.message) {
         Ok(message) => message,
         Err(reason) => return error_response(StatusCode::BAD_REQUEST, "invalid_message", reason),
     };
-    if desired_status == InteractionStatus::Approved && message.is_some() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_message",
-            "message is only allowed when rejecting",
-        );
-    }
     if body.session_id.trim().is_empty() {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -373,6 +507,72 @@ pub(crate) async fn respond_interaction(
                 ),
             );
         }
+        let (desired_status, decision_answers) = match interaction.kind.as_str() {
+            "permission" | "plan" => {
+                let status = match action.as_str() {
+                    "approve" => InteractionStatus::Approved,
+                    "reject" => InteractionStatus::Rejected,
+                    _ => {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_action",
+                            "action must be approve or reject for this interaction",
+                        )
+                    }
+                };
+                if status == InteractionStatus::Approved && message.is_some() {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_message",
+                        "message is only allowed when rejecting",
+                    );
+                }
+                if body.answers.is_some() {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_answers",
+                        "answers are only allowed for question interactions",
+                    );
+                }
+                (status, None)
+            }
+            "question" => {
+                if action != "answer" {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_action",
+                        "question interactions require action answer",
+                    );
+                }
+                if message.is_some() {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_message",
+                        "message is not allowed when answering a question",
+                    );
+                }
+                let Some(answers) = body.answers.as_ref() else {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "missing_answers",
+                        "answers are required for question interactions",
+                    );
+                };
+                match validate_question_answers(&interaction.tool_input, answers) {
+                    Ok(answers) => (InteractionStatus::Approved, Some(answers)),
+                    Err(reason) => {
+                        return error_response(StatusCode::BAD_REQUEST, "invalid_answers", &reason)
+                    }
+                }
+            }
+            _ => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_interaction_kind",
+                    "unsupported interaction kind",
+                )
+            }
+        };
         let previous = interaction.clone();
         if interaction.expires_at <= now {
             interaction.status = InteractionStatus::Expired;
@@ -384,9 +584,9 @@ pub(crate) async fn respond_interaction(
             interaction.resolved_by_name = Some(device.name.clone());
             interaction.decision_message = message.clone();
         }
-        (interaction.clone(), previous)
+        (interaction.clone(), previous, decision_answers)
     };
-    let (updated, previous) = updated;
+    let (updated, previous, decision_answers) = updated;
 
     if updated.status == InteractionStatus::Expired {
         if let Err(error) = state.save_interaction(&updated).await {
@@ -405,6 +605,7 @@ pub(crate) async fn respond_interaction(
             InteractionDecision {
                 status: InteractionStatus::Expired,
                 message: None,
+                answers: None,
             },
         )
         .await;
@@ -421,14 +622,16 @@ pub(crate) async fn respond_interaction(
                 Some(json!({ "tool": updated.tool_name, "kind": updated.kind })),
             )
             .await;
+        let expired_label = match updated.kind.as_str() {
+            "question" => "Question request expired",
+            "plan" => "Plan approval expired",
+            _ => "Permission request expired",
+        };
         let _ = state
             .emit(
                 &updated.session_id,
                 "InteractionExpired",
-                format!(
-                    "Permission request expired: {}",
-                    preview(&updated.summary, 120)
-                ),
+                format!("{expired_label}: {}", preview(&updated.summary, 120)),
                 Some(json!({
                     "interaction_id": updated.id,
                     "kind": updated.kind,
@@ -444,10 +647,10 @@ pub(crate) async fn respond_interaction(
         );
     }
 
-    let outcome = if updated.status == InteractionStatus::Approved {
-        "approved"
-    } else {
-        "rejected"
+    let outcome = match (updated.kind.as_str(), updated.status) {
+        ("question", InteractionStatus::Approved) => "answered",
+        (_, InteractionStatus::Approved) => "approved",
+        _ => "rejected",
     };
     if let Err(error) = state.save_interaction(&updated).await {
         tracing::error!(error = %error, interaction_id = %updated.id, "failed to persist resolved interaction");
@@ -465,6 +668,7 @@ pub(crate) async fn respond_interaction(
         InteractionDecision {
             status: updated.status,
             message: updated.decision_message.clone(),
+            answers: decision_answers,
         },
     )
     .await;
@@ -480,16 +684,22 @@ pub(crate) async fn respond_interaction(
             Some(json!({
                 "outcome": outcome,
                 "tool": updated.tool_name,
+                "kind": updated.kind,
                 "local": device.local,
             })),
         )
         .await;
 
+    let resolved_summary = match updated.kind.as_str() {
+        "question" => format!("Question answered: {}", preview(&updated.summary, 120)),
+        "plan" => format!("Plan {outcome}: {}", preview(&updated.summary, 120)),
+        _ => format!("Permission {outcome}: {}", preview(&updated.summary, 120)),
+    };
     let _ = state
         .emit(
             &updated.session_id,
             "InteractionResolved",
-            format!("Permission {outcome}: {}", preview(&updated.summary, 120)),
+            resolved_summary,
             Some(json!({
                 "interaction_id": updated.id,
                 "kind": updated.kind,
@@ -517,4 +727,81 @@ pub(crate) async fn pending_interactions(state: &Arc<AppState>) -> Vec<Interacti
     drop(map);
     pending.sort_by_key(|i| std::cmp::Reverse(i.created_at));
     pending
+}
+
+/// Expires pending interactions for a session when a new prompt starts or the
+/// session stops/ends. Resolving the waiter as expired makes the hook return
+/// 204 and fall back locally; the interaction can no longer be approved.
+pub(crate) async fn cancel_session_pending_interactions(
+    state: &Arc<AppState>,
+    session_id: &str,
+    reason: &str,
+) -> Vec<Interaction> {
+    let ids: Vec<String> = {
+        let map = state.interactions.read().await;
+        map.values()
+            .filter(|i| i.session_id == session_id && i.status == InteractionStatus::Pending)
+            .map(|i| i.id.clone())
+            .collect()
+    };
+    let mut cancelled = Vec::new();
+    for id in ids {
+        let now = now_ms();
+        let updated = {
+            let mut map = state.interactions.write().await;
+            let Some(interaction) = map.get_mut(&id) else {
+                continue;
+            };
+            if interaction.status != InteractionStatus::Pending {
+                continue;
+            }
+            interaction.status = InteractionStatus::Expired;
+            interaction.resolved_at = Some(now);
+            interaction.clone()
+        };
+        if let Err(error) = state.save_interaction(&updated).await {
+            tracing::error!(error = %error, interaction_id = %updated.id, "failed to persist cancelled interaction");
+        }
+        notify_waiter(
+            state,
+            &id,
+            InteractionDecision {
+                status: InteractionStatus::Expired,
+                message: None,
+                answers: None,
+            },
+        )
+        .await;
+        clear_session_pending(state, &updated.session_id, &id).await;
+        cancel_permission_reminder(state, &id).await;
+        state
+            .audit(
+                "interaction.cancelled",
+                None,
+                Some(&updated.session_id),
+                Some(&updated.id),
+                None,
+                Some(json!({ "tool": updated.tool_name, "kind": updated.kind, "reason": reason })),
+            )
+            .await;
+        let _ = state
+            .emit(
+                &updated.session_id,
+                "InteractionExpired",
+                format!(
+                    "Interaction cancelled ({reason}): {}",
+                    preview(&updated.summary, 120)
+                ),
+                Some(json!({
+                    "interaction_id": updated.id,
+                    "kind": updated.kind,
+                    "tool": updated.tool_name,
+                    "session_id": updated.session_id,
+                    "reason": reason,
+                })),
+            )
+            .await;
+        cancelled.push(updated);
+    }
+    cancelled
 }

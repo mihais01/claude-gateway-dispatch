@@ -554,6 +554,20 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub async fn update_device_last_seen(
+        &self,
+        id: &str,
+        last_seen_at: u64,
+    ) -> Result<bool, String> {
+        let result = sqlx::query("UPDATE devices SET last_seen_at = ? WHERE id = ?")
+            .bind(last_seen_at as i64)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| map_err("update device last_seen", e))?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn delete_device(&self, id: &str) -> Result<(), String> {
         sqlx::query("DELETE FROM devices WHERE id = ?")
             .bind(id)

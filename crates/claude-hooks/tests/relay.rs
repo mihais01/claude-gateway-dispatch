@@ -240,6 +240,73 @@ fn interactive_mode_can_be_disabled_by_env() {
 }
 
 #[test]
+fn pre_tool_use_question_and_plan_return_exact_responses_only() {
+    let question_body = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"questions":[{"question":"Which?"}],"answers":{"Which?":"A"}}}}"#;
+    let question = spawn_mock("200 OK", question_body, Duration::ZERO);
+    let payload = serde_json::json!({
+        "session_id": "session-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "AskUserQuestion",
+        "tool_use_id": "tool-q-1",
+        "tool_input": {"questions": [{"question": "Which?"}]}
+    })
+    .to_string();
+    let run = run_hook(&payload, &[("CRC_BACKEND_URL", &question.url)]);
+    assert!(run.success);
+    assert_eq!(run.stdout, question_body);
+    let requests = question.received.lock().unwrap();
+    assert!(requests[0].starts_with("POST /api/v1/hooks/ingest?wait=1 HTTP/1.1"));
+
+    let plan_body = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"hold"}}"#;
+    let plan = spawn_mock("200 OK", plan_body, Duration::ZERO);
+    let payload = serde_json::json!({
+        "session_id": "session-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "ExitPlanMode",
+        "tool_use_id": "tool-p-1",
+        "tool_input": {"plan": "# Plan", "planFilePath": "plan.md"}
+    })
+    .to_string();
+    let run = run_hook(&payload, &[("CRC_BACKEND_URL", &plan.url)]);
+    assert!(run.success);
+    assert_eq!(run.stdout, plan_body);
+
+    // A bare allow without updatedInput is not a valid question answer.
+    let invalid = spawn_mock(
+        "200 OK",
+        r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#,
+        Duration::ZERO,
+    );
+    let payload = serde_json::json!({
+        "session_id": "session-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "AskUserQuestion",
+        "tool_use_id": "tool-q-2",
+        "tool_input": {"questions": [{"question": "Which?"}]}
+    })
+    .to_string();
+    let run = run_hook(&payload, &[("CRC_BACKEND_URL", &invalid.url)]);
+    assert!(run.success);
+    assert!(run.stdout.is_empty());
+
+    // Other PreToolUse tools stay non-blocking.
+    let bash = spawn_mock("200 OK", r#"{"ok":true,"seq":1}"#, Duration::ZERO);
+    let payload = serde_json::json!({
+        "session_id": "session-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_use_id": "tool-b-1",
+        "tool_input": {"command": "echo ok"}
+    })
+    .to_string();
+    let run = run_hook(&payload, &[("CRC_BACKEND_URL", &bash.url)]);
+    assert!(run.success);
+    assert!(run.stdout.is_empty());
+    let requests = bash.received.lock().unwrap();
+    assert!(requests[0].starts_with("POST /api/v1/hooks/ingest HTTP/1.1"));
+}
+
+#[test]
 fn invalid_stdin_exits_silently() {
     let run = run_hook("not json", &[("CRC_BACKEND_URL", "http://127.0.0.1:1")]);
     assert!(run.success);

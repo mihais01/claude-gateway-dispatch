@@ -154,8 +154,27 @@ pub fn resolve_config(file: FileConfig, env: EnvLookup<'_>) -> Result<EffectiveC
     let bind_local = env_value(env, "CRC_BIND_LOCAL")
         .or(file.bind_local)
         .unwrap_or_else(|| "127.0.0.1:8787".to_string());
+    let local_addr: std::net::SocketAddr = bind_local
+        .parse()
+        .map_err(|_| format!("bind_local must be a loopback IP:port address (got {bind_local})"))?;
+    if !local_addr.ip().is_loopback() {
+        return Err(format!(
+            "bind_local must bind a loopback address; refusing {bind_local}"
+        ));
+    }
     let bind_remote = env_value(env, "CRC_BIND_REMOTE").or(file.bind_remote);
     let bind_remote = non_empty(bind_remote);
+    if let Some(remote) = bind_remote.as_deref() {
+        let remote_addr: std::net::SocketAddr = remote.parse().map_err(|_| {
+            format!("bind_remote must be an IP:port address on a private interface (got {remote})")
+        })?;
+        if remote_addr.ip().is_unspecified() {
+            return Err(
+                "bind_remote must be a specific private interface address, not 0.0.0.0/[::]"
+                    .to_string(),
+            );
+        }
+    }
 
     let data_dir = env_value(env, "CRC_DATA_DIR")
         .or(file.data_dir)
@@ -401,5 +420,31 @@ pairing_rate_limit_attempts = 4
         let bad = env_from(&[("CRC_PAIRING_TTL_MS", "not-a-number")]);
         assert!(resolve_config(FileConfig::default(), &bad).is_err());
         assert!(parse_file_config("unknown_field = 1").is_err());
+    }
+
+    #[test]
+    fn rejects_non_loopback_local_listener_and_unspecified_remote() {
+        let exposed = env_from(&[("CRC_BIND_LOCAL", "0.0.0.0:8787")]);
+        let error = resolve_config(FileConfig::default(), &exposed)
+            .err()
+            .unwrap();
+        assert!(error.contains("loopback"));
+        let lan = env_from(&[("CRC_BIND_LOCAL", "192.0.2.10:8787")]);
+        assert!(resolve_config(FileConfig::default(), &lan).is_err());
+        let invalid = env_from(&[("CRC_BIND_LOCAL", "localhost:8787")]);
+        assert!(resolve_config(FileConfig::default(), &invalid).is_err());
+        let remote_wild = env_from(&[
+            ("LOCALAPPDATA", r"C:\Users\demo\AppData\Local"),
+            ("CRC_BIND_REMOTE", "0.0.0.0:8787"),
+        ]);
+        let error = resolve_config(FileConfig::default(), &remote_wild)
+            .err()
+            .unwrap();
+        assert!(error.contains("bind_remote"));
+        let v6 = env_from(&[
+            ("LOCALAPPDATA", r"C:\Users\demo\AppData\Local"),
+            ("CRC_BIND_LOCAL", "[::1]:8787"),
+        ]);
+        assert!(resolve_config(FileConfig::default(), &v6).is_ok());
     }
 }

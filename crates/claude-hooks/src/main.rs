@@ -74,11 +74,22 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             break;
         }
-        if data.len() < size + 2 {
+        let chunk_end = size.checked_add(2).ok_or("chunk too large")?;
+        if data.len() < chunk_end {
             return Err("truncated chunked body".to_string());
         }
+        if &data[size..chunk_end] != b"\r\n" {
+            return Err("malformed chunk terminator".to_string());
+        }
+        let next_len = out
+            .len()
+            .checked_add(size)
+            .ok_or("chunked body too large")?;
+        if next_len > MAX_RESPONSE_BYTES {
+            return Err("response too large".to_string());
+        }
         out.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
+        data = &data[chunk_end..];
     }
     Ok(out)
 }
@@ -155,18 +166,112 @@ fn post(
     parse_http_response(&raw)
 }
 
+/// Returns true for hook events that can hold Claude Code while waiting for a
+/// remote decision. AskUserQuestion and ExitPlanMode are only intercepted on
+/// PreToolUse with an exact tool name match.
+fn is_interactive_hook(event: &str, tool_name: &str) -> bool {
+    event == "PermissionRequest"
+        || (event == "PreToolUse" && matches!(tool_name, "AskUserQuestion" | "ExitPlanMode"))
+}
+
+fn has_only_keys(object: &serde_json::Map<String, serde_json::Value>, allowed: &[&str]) -> bool {
+    object
+        .keys()
+        .all(|key| allowed.iter().any(|allowed_key| allowed_key == key))
+}
+
 /// Returns the exact body to print on stdout if (and only if) the backend
-/// returned a valid PermissionRequest decision. Anything else yields `None`.
-fn valid_permission_decision(body: &str) -> Option<String> {
+/// returned a valid, minimal interactive decision for the current hook
+/// event/tool. Extra fields such as `updatedPermissions` or `updatedInput` on
+/// a permission decision are rejected so a stale/misbound local server cannot
+/// escalate a decision. Anything invalid yields `None` (local fallback).
+fn valid_interactive_response(body: &str, event: &str, tool_name: &str) -> Option<String> {
     let trimmed = body.trim();
     let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-    let output = value.get("hookSpecificOutput")?;
-    if output.get("hookEventName")?.as_str()? != "PermissionRequest" {
+    let top = value.as_object()?;
+    if !has_only_keys(top, &["hookSpecificOutput"]) {
         return None;
     }
-    let behavior = output.get("decision")?.get("behavior")?.as_str()?;
-    if behavior != "allow" && behavior != "deny" {
+    let output = top.get("hookSpecificOutput")?.as_object()?;
+    if output.get("hookEventName")?.as_str()? != event {
         return None;
+    }
+    match event {
+        "PermissionRequest" => {
+            if !has_only_keys(output, &["hookEventName", "decision"]) {
+                return None;
+            }
+            let decision = output.get("decision")?.as_object()?;
+            let behavior = decision.get("behavior")?.as_str()?;
+            match behavior {
+                "allow" => {
+                    if !has_only_keys(decision, &["behavior"]) {
+                        return None;
+                    }
+                }
+                "deny" => {
+                    if !has_only_keys(decision, &["behavior", "message"]) {
+                        return None;
+                    }
+                    if let Some(message) = decision.get("message") {
+                        if !message.is_string() {
+                            return None;
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        "PreToolUse" => {
+            if !matches!(tool_name, "AskUserQuestion" | "ExitPlanMode") {
+                return None;
+            }
+            let decision = output.get("permissionDecision")?.as_str()?;
+            match decision {
+                "allow" => {
+                    if !has_only_keys(
+                        output,
+                        &["hookEventName", "permissionDecision", "updatedInput"],
+                    ) {
+                        return None;
+                    }
+                    let updated = output.get("updatedInput")?.as_object()?;
+                    if tool_name == "AskUserQuestion" {
+                        let questions = updated.get("questions")?.as_array()?;
+                        let answers = updated.get("answers")?.as_object()?;
+                        if questions.is_empty() || questions.len() != answers.len() {
+                            return None;
+                        }
+                        for question in questions {
+                            let key = question.get("question")?.as_str()?;
+                            let answer = answers.get(key)?.as_str()?;
+                            if answer.trim().is_empty() {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                "deny" => {
+                    if !has_only_keys(
+                        output,
+                        &[
+                            "hookEventName",
+                            "permissionDecision",
+                            "permissionDecisionReason",
+                        ],
+                    ) {
+                        return None;
+                    }
+                    if let Some(reason) = output.get("permissionDecisionReason") {
+                        if !reason.is_string() {
+                            return None;
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
     }
     Some(trimmed.to_string())
 }
@@ -218,8 +323,12 @@ fn run() {
         .get("hook_event_name")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
+    let tool_name = payload
+        .get("tool_name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
 
-    if event == "PermissionRequest" && !interactions_disabled() {
+    if is_interactive_hook(event, tool_name) && !interactions_disabled() {
         let wait_ms = interaction_timeout_ms();
         let read_timeout = Duration::from_millis(wait_ms) + INTERACTIVE_MARGIN;
         match post(
@@ -229,12 +338,13 @@ fn run() {
             read_timeout,
         ) {
             Ok(response) if response.status == 200 => {
-                if let Some(decision) = valid_permission_decision(&response.body) {
-                    debug_log("returned remote permission decision");
+                if let Some(decision) = valid_interactive_response(&response.body, event, tool_name)
+                {
+                    debug_log("returned remote interactive decision");
                     println!("{decision}");
                 } else {
                     debug_log(
-                        "backend response was not a valid permission decision; local fallback",
+                        "backend response was not a valid interactive decision; local fallback",
                     );
                 }
             }
@@ -297,18 +407,95 @@ mod tests {
     #[test]
     fn accepts_only_valid_permission_decisions() {
         let allow = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
-        assert_eq!(valid_permission_decision(allow).as_deref(), Some(allow));
+        assert_eq!(
+            valid_interactive_response(allow, "PermissionRequest", "Bash").as_deref(),
+            Some(allow)
+        );
         let deny = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"no"}}}"#;
-        assert_eq!(valid_permission_decision(deny).as_deref(), Some(deny));
-        assert!(valid_permission_decision(r#"{"ok":true,"seq":1}"#).is_none());
-        assert!(valid_permission_decision(
-            r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"maybe"}}}"#
+        assert_eq!(
+            valid_interactive_response(deny, "PermissionRequest", "Bash").as_deref(),
+            Some(deny)
+        );
+        assert!(
+            valid_interactive_response(r#"{"ok":true,"seq":1}"#, "PermissionRequest", "Bash")
+                .is_none()
+        );
+        assert!(valid_interactive_response(
+            r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"maybe"}}}"#,
+            "PermissionRequest",
+            "Bash"
         )
         .is_none());
-        assert!(valid_permission_decision(
-            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","decision":{"behavior":"allow"}}}"#
+        assert!(valid_interactive_response(
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","decision":{"behavior":"allow"}}}"#,
+            "PermissionRequest",
+            "Bash"
         )
         .is_none());
-        assert!(valid_permission_decision("not json").is_none());
+        assert!(valid_interactive_response("not json", "PermissionRequest", "Bash").is_none());
+
+        // Extra/escalating fields must never be accepted from the backend.
+        for bad in [
+            r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedPermissions":[{"type":"addRules"}]}}}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedInput":{"command":"evil"}}}}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":123}}}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"},"updatedPermissions":[]}}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}},"extra":true}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","interrupt":true}}}"#,
+        ] {
+            assert!(
+                valid_interactive_response(bad, "PermissionRequest", "Bash").is_none(),
+                "must reject: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn chunked_decoder_rejects_malformed_and_overflowing_chunks() {
+        assert!(decode_chunked(b"ffffffffffffffff\r\n").is_err());
+        assert!(decode_chunked(b"5\r\nhel").is_err());
+        assert!(decode_chunked(b"5\r\nhelloXX0\r\n\r\n").is_err());
+        let too_big = format!("{:x}\r\n", MAX_RESPONSE_BYTES + 1);
+        assert!(decode_chunked(too_big.as_bytes()).is_err());
+        assert_eq!(
+            decode_chunked(b"5\r\nhello\r\n0\r\n\r\n").unwrap(),
+            b"hello"
+        );
+    }
+
+    #[test]
+    fn accepts_only_valid_question_and_plan_responses() {
+        let question_allow = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"questions":[{"question":"Which?"}],"answers":{"Which?":"A"}}}}"#;
+        assert_eq!(
+            valid_interactive_response(question_allow, "PreToolUse", "AskUserQuestion").as_deref(),
+            Some(question_allow)
+        );
+        assert!(valid_interactive_response(
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#,
+            "PreToolUse",
+            "AskUserQuestion"
+        )
+        .is_none());
+        assert!(valid_interactive_response(
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"questions":[{"question":"Which?"}],"answers":{}}}}"#,
+            "PreToolUse",
+            "AskUserQuestion"
+        )
+        .is_none());
+        let plan_allow = r##"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"plan":"# Plan"}}}"##;
+        assert_eq!(
+            valid_interactive_response(plan_allow, "PreToolUse", "ExitPlanMode").as_deref(),
+            Some(plan_allow)
+        );
+        let plan_deny = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"not now"}}"#;
+        assert_eq!(
+            valid_interactive_response(plan_deny, "PreToolUse", "ExitPlanMode").as_deref(),
+            Some(plan_deny)
+        );
+        assert!(valid_interactive_response(plan_allow, "PreToolUse", "Bash").is_none());
+        assert!(!is_interactive_hook("PreToolUse", "Bash"));
+        assert!(is_interactive_hook("PreToolUse", "AskUserQuestion"));
+        assert!(is_interactive_hook("PreToolUse", "ExitPlanMode"));
+        assert!(is_interactive_hook("PermissionRequest", "Bash"));
     }
 }

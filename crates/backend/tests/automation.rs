@@ -5,6 +5,7 @@ use crc_backend::{
 };
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn request() -> PromptSubmissionRequest {
@@ -12,12 +13,18 @@ fn request() -> PromptSubmissionRequest {
         session_id: "session-1".to_string(),
         project: "demo-project".to_string(),
         session_title: "Demo title".to_string(),
+        transcript_path: String::new(),
         prompt: "hello from test".to_string(),
     }
 }
 
 fn setup_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("crc-automation-test-{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "crc-automation-test-{}-{sequence}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -100,5 +107,97 @@ async fn parses_adapter_outcomes() {
         .unwrap_err();
     assert!(error.contains("failed to start"));
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn passes_selection_and_transcript_arguments() {
+    let dir = setup_dir();
+    let args_file = dir.join("args.txt");
+    let script = write_cmd(
+        &dir,
+        "args.cmd",
+        &format!(
+            r#"echo %* > "{}"
+echo {{"status":"submitted","detail":"ok"}}"#,
+            args_file.display()
+        ),
+    );
+    let mut req = request();
+    req.transcript_path = r"C:\work\demo\session.jsonl".to_string();
+    let out = CommandPromptSubmitter::new(script, Duration::from_secs(5))
+        .submit(req)
+        .await
+        .unwrap();
+    assert!(matches!(out, PromptSubmitOutcome::Submitted { .. }));
+    let args = fs::read_to_string(&args_file).unwrap();
+    assert!(args.contains("submit-prompt"));
+    assert!(args.contains("--session-id session-1"));
+    assert!(args.contains("--project demo-project"));
+    assert!(args.contains("--session-title \"Demo title\""));
+    assert!(args.contains("--select"));
+    assert!(args.contains(r"--transcript-path C:\work\demo\session.jsonl"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn serializes_concurrent_submissions() {
+    let dir = setup_dir();
+    let log_file = dir.join("order.log");
+    let script = write_cmd(
+        &dir,
+        "serial.cmd",
+        &format!(
+            r#"echo start >> "{}"
+ping -n 2 127.0.0.1 >nul
+echo end >> "{}"
+echo {{"status":"submitted","detail":"ok"}}"#,
+            log_file.display(),
+            log_file.display()
+        ),
+    );
+    let submitter = Arc::new(CommandPromptSubmitter::new(script, Duration::from_secs(10)));
+    let (first, second) = tokio::join!(submitter.submit(request()), submitter.submit(request()));
+    assert!(matches!(
+        first.unwrap(),
+        PromptSubmitOutcome::Submitted { .. }
+    ));
+    assert!(matches!(
+        second.unwrap(),
+        PromptSubmitOutcome::Submitted { .. }
+    ));
+    let log = fs::read_to_string(&log_file).unwrap();
+    let lines: Vec<&str> = log
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(lines, vec!["start", "end", "start", "end"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rejects_submitted_json_on_nonzero_exit_and_times_out_uncertain() {
+    let dir = setup_dir();
+    let nonzero = write_cmd(
+        &dir,
+        "nonzero.cmd",
+        r#"echo {"status":"submitted","detail":"lied"}
+exit /b 3"#,
+    );
+    let error = CommandPromptSubmitter::new(nonzero, Duration::from_secs(5))
+        .submit(request())
+        .await
+        .unwrap_err();
+    assert!(error.contains("exited with"));
+
+    let slow = write_cmd(&dir, "slow.cmd", "ping -n 10 127.0.0.1 >nul");
+    let started = std::time::Instant::now();
+    let outcome = CommandPromptSubmitter::new(slow, Duration::from_millis(150))
+        .submit(request())
+        .await
+        .unwrap();
+    assert!(matches!(outcome, PromptSubmitOutcome::Uncertain { .. }));
+    assert!(started.elapsed() < Duration::from_secs(3));
     let _ = fs::remove_dir_all(&dir);
 }

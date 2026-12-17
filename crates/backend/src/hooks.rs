@@ -1,7 +1,8 @@
 //! Hook ingestion: non-blocking lifecycle events and blocking permission interactions.
 
 use crate::interactions::{
-    await_interaction_decision, permission_hook_payload, register_interaction,
+    await_interaction_decision, cancel_session_pending_interactions, permission_hook_payload,
+    pre_tool_use_hook_payload, question_prompts, register_interaction,
 };
 use crate::model::*;
 use crate::notifications::{notify_for_event, notify_permission_requested};
@@ -27,6 +28,20 @@ pub(crate) struct IngestQuery {
 
 fn is_truthy(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn valid_hook_text(value: &str, max_chars: usize, allow_whitespace: bool) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= max_chars
+        && !value.chars().any(char::is_control)
+        && (allow_whitespace || !value.chars().any(char::is_whitespace))
+}
+
+fn valid_tool_name(value: &str) -> bool {
+    valid_hook_text(value, 128, false)
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
 }
 
 /// Builds a stable idempotency key from hook payload fields that carry a strong
@@ -87,15 +102,31 @@ pub(crate) async fn ingest_hook(
     let Some(session_id) = str_field(&payload, "session_id").filter(|s| !s.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "missing session_id").into_response();
     };
+    if !valid_hook_text(session_id, 128, false) {
+        return (StatusCode::BAD_REQUEST, "invalid session_id").into_response();
+    }
     let Some(hook_event) = str_field(&payload, "hook_event_name").filter(|s| !s.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "missing hook_event_name").into_response();
     };
-
+    if !valid_hook_text(hook_event, 64, false) {
+        return (StatusCode::BAD_REQUEST, "invalid hook_event_name").into_response();
+    }
     let now = now_ms();
     let cwd = str_field(&payload, "cwd").unwrap_or("").to_string();
+    if !cwd.is_empty() && !valid_hook_text(&cwd, 4096, true) {
+        return (StatusCode::BAD_REQUEST, "invalid cwd").into_response();
+    }
     let transcript_path = str_field(&payload, "transcript_path")
         .unwrap_or("")
         .to_string();
+    if !transcript_path.is_empty() && !valid_hook_text(&transcript_path, 4096, true) {
+        return (StatusCode::BAD_REQUEST, "invalid transcript_path").into_response();
+    }
+    if let Some(tool_name) = str_field(&payload, "tool_name") {
+        if !valid_tool_name(tool_name) {
+            return (StatusCode::BAD_REQUEST, "invalid tool_name").into_response();
+        }
+    }
     let session_id = session_id.to_string();
     let hook_event = hook_event.to_string();
     let wait_requested = is_truthy(query.wait.as_deref());
@@ -155,8 +186,8 @@ pub(crate) async fn ingest_hook(
             if !cwd.is_empty() && session.cwd.is_empty() {
                 session.cwd = cwd.clone();
             }
-            if session.transcript_path.is_empty() && !transcript_path.is_empty() {
-                session.transcript_path = transcript_path;
+            if !transcript_path.is_empty() {
+                session.transcript_path = transcript_path.clone();
             }
 
             match hook_event.as_str() {
@@ -195,15 +226,75 @@ pub(crate) async fn ingest_hook(
                     let tool = str_field(&payload, "tool_name").unwrap_or("unknown");
                     let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
                     let sum = tool_summary(tool, &input);
-                    set_session_state(session, SessionState::Running, &hook_event);
-                    session.current_tool = Some(tool.to_string());
-                    kind = "ToolExecutionStarted".into();
-                    summary = sum;
-                    detail = Some(json!({
-                        "tool": tool,
-                        "tool_use_id": str_field(&payload, "tool_use_id"),
-                        "input": input,
-                    }));
+                    let interactive_kind = match tool {
+                        "AskUserQuestion"
+                            if input.is_object() && question_prompts(&input).is_ok() =>
+                        {
+                            Some((
+                                "question",
+                                "QuestionRequested",
+                                SessionState::WaitingForUserInput,
+                            ))
+                        }
+                        "ExitPlanMode" if input.is_object() => Some((
+                            "plan",
+                            "PlanApprovalRequested",
+                            SessionState::WaitingForPlanApproval,
+                        )),
+                        _ => None,
+                    };
+                    if let Some((interaction_kind, event_kind, next_state)) = interactive_kind {
+                        let interaction_id = Uuid::new_v4().to_string();
+                        let expires_at = now + state.config.interaction_ttl_ms;
+                        set_session_state(session, next_state, &hook_event);
+                        session.current_tool = Some(tool.to_string());
+                        session.pending_interaction = Some(PendingInteraction {
+                            id: interaction_id.clone(),
+                            kind: interaction_kind.into(),
+                            tool_name: tool.to_string(),
+                            summary: sum.clone(),
+                            created_at: now,
+                            expires_at,
+                        });
+                        new_interaction = Some(Interaction {
+                            id: interaction_id.clone(),
+                            session_id: session_id.clone(),
+                            project: session.project.clone(),
+                            session_title: session.title.clone(),
+                            kind: interaction_kind.into(),
+                            tool_name: tool.to_string(),
+                            tool_input: input.clone(),
+                            permission_suggestions: None,
+                            summary: sum.clone(),
+                            created_at: now,
+                            expires_at,
+                            status: InteractionStatus::Pending,
+                            resolved_at: None,
+                            resolved_by: None,
+                            resolved_by_name: None,
+                            decision_message: None,
+                        });
+                        kind = event_kind.into();
+                        summary = sum;
+                        detail = Some(json!({
+                            "interaction_id": interaction_id,
+                            "kind": interaction_kind,
+                            "tool": tool,
+                            "session_id": session_id,
+                            "input": input,
+                            "expires_at": expires_at,
+                        }));
+                    } else {
+                        set_session_state(session, SessionState::Running, &hook_event);
+                        session.current_tool = Some(tool.to_string());
+                        kind = "ToolExecutionStarted".into();
+                        summary = sum;
+                        detail = Some(json!({
+                            "tool": tool,
+                            "tool_use_id": str_field(&payload, "tool_use_id"),
+                            "input": input,
+                        }));
+                    }
                 }
                 "PostToolUse" => {
                     let tool = str_field(&payload, "tool_name").unwrap_or("unknown");
@@ -387,6 +478,14 @@ pub(crate) async fn ingest_hook(
             tracing::error!(error = %error, session_id = %session_id, "failed to persist session");
         }
     }
+    if new_interaction.is_none()
+        && matches!(
+            hook_event.as_str(),
+            "UserPromptSubmit" | "Stop" | "StopFailure" | "SessionEnd"
+        )
+    {
+        cancel_session_pending_interactions(&state, &session_id, "session advanced or ended").await;
+    }
 
     if let Some(interaction) = new_interaction {
         let interaction_id = interaction.id.clone();
@@ -397,15 +496,23 @@ pub(crate) async fn ingest_hook(
         if let Some(key) = dedupe_key.as_deref() {
             state.hook_dedupe_record(key, seq).await;
         }
-        notify_permission_requested(&state, session_snapshot.as_ref(), &interaction_for_notify)
-            .await;
+        if interaction_for_notify.kind == "permission" {
+            notify_permission_requested(&state, session_snapshot.as_ref(), &interaction_for_notify)
+                .await;
+        }
         if wait_requested {
             match await_interaction_decision(&state, &interaction_id, expires_at, rx).await {
                 Some(decision) => {
-                    match permission_hook_payload(decision.status, decision.message.as_deref()) {
+                    let payload = match interaction_for_notify.kind.as_str() {
+                        "permission" => {
+                            permission_hook_payload(decision.status, decision.message.as_deref())
+                        }
+                        _ => pre_tool_use_hook_payload(&interaction_for_notify, &decision),
+                    };
+                    match payload {
                         Some(payload) => (StatusCode::OK, Json(payload)).into_response(),
                         // Expired or otherwise unresolved: no stdout, let Claude Code use
-                        // its normal local permission flow.
+                        // its normal local interaction flow.
                         None => StatusCode::NO_CONTENT.into_response(),
                     }
                 }

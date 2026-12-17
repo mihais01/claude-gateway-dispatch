@@ -100,6 +100,7 @@ impl Config {
 pub struct InteractionDecision {
     pub status: InteractionStatus,
     pub message: Option<String>,
+    pub answers: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +151,7 @@ pub struct AppState {
     pub(crate) hook_dedupe: RwLock<HashMap<String, (u64, u64)>>,
     pub(crate) pair_failures: Mutex<HashMap<IpAddr, VecDeque<u64>>>,
     pub(crate) pair_global_failures: Mutex<VecDeque<u64>>,
+    pub(crate) pair_attempt_lock: Mutex<()>,
     pub(crate) audit: RwLock<VecDeque<AuditEntry>>,
     pub(crate) next_audit_id: AtomicI64,
     pub(crate) started_at_ms: u64,
@@ -201,6 +203,7 @@ pub fn new_state_with_notifications(
             hook_dedupe: RwLock::new(HashMap::new()),
             pair_failures: Mutex::new(HashMap::new()),
             pair_global_failures: Mutex::new(VecDeque::new()),
+            pair_attempt_lock: Mutex::new(()),
             audit: RwLock::new(VecDeque::new()),
             next_audit_id: AtomicI64::new(1),
             started_at_ms: now_ms(),
@@ -322,6 +325,7 @@ pub async fn open_persistent_state_with_notifications(
         hook_dedupe: RwLock::new(HashMap::new()),
         pair_failures: Mutex::new(HashMap::new()),
         pair_global_failures: Mutex::new(VecDeque::new()),
+        pair_attempt_lock: Mutex::new(()),
         audit: RwLock::new(loaded.audit.into()),
         next_audit_id: AtomicI64::new(loaded.audit_max_id + 1),
         started_at_ms: now,
@@ -589,6 +593,17 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn update_device_last_seen(
+        &self,
+        id: &str,
+        last_seen_at: u64,
+    ) -> Result<bool, String> {
+        match &self.store {
+            Some(store) => store.update_device_last_seen(id, last_seen_at).await,
+            None => Ok(true),
+        }
+    }
+
     pub(crate) async fn save_pairing(
         &self,
         key: &str,
@@ -830,6 +845,16 @@ pub(crate) fn tool_summary(tool: &str, input: &Value) -> String {
         "Glob" | "Grep" => input.get("pattern").and_then(Value::as_str),
         "WebFetch" => input.get("url").and_then(Value::as_str),
         "WebSearch" => input.get("query").and_then(Value::as_str),
+        "AskUserQuestion" => input
+            .get("questions")
+            .and_then(Value::as_array)
+            .and_then(|questions| questions.first())
+            .and_then(|question| question.get("question"))
+            .and_then(Value::as_str),
+        "ExitPlanMode" => input
+            .get("plan")
+            .and_then(Value::as_str)
+            .or_else(|| input.get("planFilePath").and_then(Value::as_str)),
         _ => input
             .as_object()
             .and_then(|m| m.values().find_map(Value::as_str)),
