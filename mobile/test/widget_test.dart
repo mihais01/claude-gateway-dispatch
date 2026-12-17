@@ -12,6 +12,7 @@ import 'package:claude_remote_control/models/models.dart';
 import 'package:claude_remote_control/screens/permission_screen.dart';
 import 'package:claude_remote_control/services/deep_links.dart';
 import 'package:claude_remote_control/services/platform_files.dart';
+import 'package:claude_remote_control/services/platform_links.dart';
 
 import 'fakes.dart';
 
@@ -50,6 +51,17 @@ class FakePlatformFiles implements PlatformFiles {
   }) async {
     saved.add((name: name, mime: mime, bytes: bytes));
     return true;
+  }
+}
+
+class FakePlatformLinks implements PlatformLinks {
+  final List<String> opened = [];
+  bool result = true;
+
+  @override
+  Future<bool> openUrl(String url) async {
+    opened.add(url);
+    return result;
   }
 }
 
@@ -1188,6 +1200,61 @@ void main() {
     await flush(tester);
     expect(backend.respondBodies.last['action'], 'approve');
     expect(backend.respondBodies.last['session_id'], 'session-1');
+    await closeApp(tester, env.controller);
+  });
+
+  testWidgets('markdown links and bare urls open externally and unsafe links are rejected', (tester) async {
+    final links = FakePlatformLinks();
+    final original = PlatformLinks.instance;
+    PlatformLinks.instance = links;
+    addTearDown(() => PlatformLinks.instance = original);
+    final backend = FakeBackend()
+      ..sessions = [makeSession(id: 'session-1')]
+      ..conversations['session-1'] = [
+        makeAssistantMessage(
+          'assistant:m1',
+          const [
+            ConversationBlock(
+              type: 'text',
+              text: '[Open docs](https://example.com/docs)',
+            ),
+            ConversationBlock(
+              type: 'text',
+              text: 'https://example.org/bare',
+            ),
+            ConversationBlock(
+              type: 'text',
+              text: '[Bad](javascript:alert(1))',
+            ),
+          ],
+          messageId: 'm1',
+        ),
+      ];
+    final env = await createReadyEnv(backend: backend);
+    await pumpApp(tester, env.controller);
+    await tester.tap(find.byKey(const Key('session-card-session-1')));
+    await flush(tester);
+
+    await tester.tap(find.textContaining('Open docs'));
+    await flush(tester);
+    expect(links.opened, ['https://example.com/docs']);
+
+    await tester.tap(find.textContaining('https://example.org/bare'));
+    await flush(tester);
+    expect(links.opened, [
+      'https://example.com/docs',
+      'https://example.org/bare',
+    ]);
+
+    await tester.tap(find.textContaining('Bad'));
+    await flush(tester);
+    expect(links.opened, hasLength(2));
+    expect(find.text('Unsupported link'), findsOneWidget);
+
+    links.result = false;
+    await tester.tap(find.textContaining('Open docs'));
+    await flush(tester);
+    expect(find.text('No app can open this link'), findsOneWidget);
     await closeApp(tester, env.controller);
   });
 

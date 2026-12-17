@@ -1,6 +1,7 @@
 package io.clauderemotecontrol.claude_remote_control
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -13,6 +14,7 @@ import java.util.UUID
 class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL = "claude_remote_control/files"
+        private const val LINK_CHANNEL = "claude_remote_control/links"
         private const val REQUEST_PICK = 4101
         private const val REQUEST_SAVE = 4102
         private const val MAX_PICK_BYTES = 25 * 1024 * 1024
@@ -82,6 +84,48 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, LINK_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                if (call.method != "openUrl") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                openExternalUrl(call.argument<String>("url"), result)
+            }
+    }
+
+    private fun openExternalUrl(raw: String?, result: MethodChannel.Result) {
+        val value = raw?.trim().orEmpty()
+        val uri = try {
+            Uri.parse(value)
+        } catch (_: Exception) {
+            null
+        }
+        val safeText = value.isNotEmpty() &&
+            value.length <= 4096 &&
+            value.none { it.code < 0x20 || it.code == 0x7F }
+        val scheme = uri?.scheme?.lowercase()
+        val allowed = safeText && uri != null && when (scheme) {
+            "http", "https" -> !uri.host.isNullOrBlank()
+            "mailto" -> !uri.schemeSpecificPart.isNullOrBlank()
+            else -> false
+        }
+        if (!allowed) {
+            result.error("unsupported_url", "Unsupported link", null)
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, uri)
+            if (scheme == "http" || scheme == "https") {
+                intent.addCategory(Intent.CATEGORY_BROWSABLE)
+            }
+            startActivity(intent)
+            result.success(true)
+        } catch (_: ActivityNotFoundException) {
+            result.success(false)
+        } catch (error: Exception) {
+            result.error("open_failed", error.message ?: "Unable to open link", null)
+        }
     }
 
     @Deprecated("Deprecated in Java")

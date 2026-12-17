@@ -6,6 +6,7 @@ import 'package:re_highlight/styles/atom-one-dark.dart';
 import 'package:re_highlight/styles/atom-one-light.dart';
 
 import '../models/models.dart';
+import '../services/platform_links.dart';
 import '../theme.dart';
 import '../utils/format.dart';
 import '../utils/syntax_highlight.dart';
@@ -314,9 +315,33 @@ class MarkdownText extends StatelessWidget {
   final String data;
   final bool selectable;
 
+  Future<void> _openLink(BuildContext context, String? href) async {
+    final value = href?.trim() ?? '';
+    if (!PlatformLinks.isAllowedUrl(value)) {
+      _showLinkMessage(context, 'Unsupported link');
+      return;
+    }
+    try {
+      final opened = await PlatformLinks.instance.openUrl(value);
+      if (!opened && context.mounted) {
+        _showLinkMessage(context, 'No app can open this link');
+      }
+    } catch (_) {
+      if (context.mounted) _showLinkMessage(context, 'Could not open link');
+    }
+  }
+
+  void _showLinkMessage(BuildContext context, String message) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(SnackBar(content: Text(message)));
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final palette = CrcPalette.of(context);
     final baseStyle = theme.textTheme.bodyMedium ?? const TextStyle();
     final codeStyle = baseStyle.copyWith(
       fontFamily: 'monospace',
@@ -336,8 +361,14 @@ class MarkdownText extends StatelessWidget {
       data: data,
       selectable: selectable,
       syntaxHighlighter: highlighter,
+      onTapLink: (_, href, _) => unawaited(_openLink(context, href)),
       styleSheet: MarkdownStyleSheet.fromTheme(theme).copyWith(
         p: baseStyle,
+        a: baseStyle.copyWith(
+          color: palette.accent,
+          decoration: TextDecoration.underline,
+          decorationColor: palette.accent,
+        ),
         code: codeStyle,
         codeblockDecoration: BoxDecoration(
           color: theme.colorScheme.surfaceContainerHighest,
