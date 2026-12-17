@@ -6,11 +6,12 @@ use crate::interactions::pending_interactions;
 use crate::model::*;
 use crate::state::*;
 use axum::{
+    body::Body,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Extension, Path, Query, State,
     },
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
         Html, IntoResponse, Response,
@@ -29,6 +30,65 @@ use tokio_stream::{
 
 pub(crate) async fn dashboard() -> Html<&'static str> {
     Html(include_str!("dashboard.html"))
+}
+
+fn static_asset(bytes: &'static [u8], content_type: &'static str) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .header("x-content-type-options", "nosniff")
+        .body(Body::from(bytes.to_vec()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub(crate) async fn favicon_ico() -> Response {
+    static_asset(
+        include_bytes!("../../../assets/branding/favicon.ico"),
+        "image/x-icon",
+    )
+}
+
+pub(crate) async fn favicon_svg() -> Response {
+    static_asset(
+        include_bytes!("../../../assets/branding/favicon.svg"),
+        "image/svg+xml",
+    )
+}
+
+pub(crate) async fn apple_touch_icon() -> Response {
+    static_asset(
+        include_bytes!("../../../assets/branding/apple-touch-icon.png"),
+        "image/png",
+    )
+}
+
+pub(crate) async fn icon_192() -> Response {
+    static_asset(
+        include_bytes!("../../../assets/branding/icon-192.png"),
+        "image/png",
+    )
+}
+
+pub(crate) async fn icon_512() -> Response {
+    static_asset(
+        include_bytes!("../../../assets/branding/icon-512.png"),
+        "image/png",
+    )
+}
+
+pub(crate) async fn icon_maskable_512() -> Response {
+    static_asset(
+        include_bytes!("../../../assets/branding/icon-maskable-512.png"),
+        "image/png",
+    )
+}
+
+pub(crate) async fn web_manifest() -> Response {
+    static_asset(
+        include_bytes!("../../../assets/branding/manifest.webmanifest"),
+        "application/manifest+json",
+    )
 }
 
 pub(crate) async fn health(State(state): State<Arc<AppState>>) -> Response {

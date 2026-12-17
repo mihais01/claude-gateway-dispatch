@@ -277,6 +277,80 @@ void main() {
     await closeApp(tester, env.controller);
   });
 
+  testWidgets('dashboard groups sessions by folder and collapses groups', (tester) async {
+    final now = DateTime.now();
+    final backend = FakeBackend()
+      ..sessions = [
+        makeSession(
+          id: 'session-1',
+          title: 'Newest alpha',
+          project: 'alpha-project',
+          lastActivity: now,
+        ),
+        makeSession(
+          id: 'session-2',
+          title: 'Worktree alpha',
+          project: 'alpha-project',
+          cwd: 'C:\\work\\alpha-worktree',
+          lastActivity: now.subtract(const Duration(minutes: 1)),
+        ),
+        makeSession(
+          id: 'session-3',
+          title: 'Beta task',
+          project: 'beta-project',
+          lastActivity: now.subtract(const Duration(minutes: 2)),
+        ),
+      ];
+    final env = await createReadyEnv(backend: backend);
+    await pumpApp(tester, env.controller);
+
+    final alphaHeader = find.byKey(const Key('folder-group-alpha-project'));
+    final betaHeader = find.byKey(const Key('folder-group-beta-project'));
+    expect(alphaHeader, findsOneWidget);
+    expect(betaHeader, findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('folder-count-alpha-project')),
+        matching: find.text('2'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      tester.getTopLeft(alphaHeader).dy,
+      lessThan(tester.getTopLeft(betaHeader).dy),
+    );
+    expect(
+      tester.getTopLeft(find.byKey(const Key('session-card-session-1'))).dy,
+      lessThan(tester.getTopLeft(find.byKey(const Key('session-card-session-2'))).dy),
+    );
+
+    await tester.tap(alphaHeader);
+    await tester.pump();
+    expect(find.byKey(const Key('session-card-session-1')), findsNothing);
+    expect(find.byKey(const Key('session-card-session-2')), findsNothing);
+    expect(find.byKey(const Key('session-card-session-3')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('folder-count-alpha-project')),
+        matching: find.text('2'),
+      ),
+      findsOneWidget,
+    );
+
+    await tester.tap(alphaHeader);
+    await tester.pump();
+    expect(find.byKey(const Key('session-card-session-1')), findsOneWidget);
+    expect(find.byKey(const Key('session-card-session-2')), findsOneWidget);
+
+    await tester.enterText(find.byKey(const Key('session-search')), 'BETA');
+    await tester.pump();
+    expect(alphaHeader, findsNothing);
+    expect(betaHeader, findsOneWidget);
+    expect(find.byKey(const Key('session-card-session-1')), findsNothing);
+    expect(find.byKey(const Key('session-card-session-3')), findsOneWidget);
+    await closeApp(tester, env.controller);
+  });
+
   testWidgets('dashboard search filters sessions by name, project, path, and id', (tester) async {
     final backend = FakeBackend()
       ..sessions = [
@@ -337,8 +411,8 @@ void main() {
 
     expect(find.text('Desktop session name'), findsOneWidget);
     expect(find.text('demo-project'), findsOneWidget);
-    expect(find.text('fallback-project'), findsOneWidget);
-    expect(find.text('same-name'), findsOneWidget);
+    expect(find.text('fallback-project'), findsNWidgets(2));
+    expect(find.text('same-name'), findsNWidgets(2));
 
     await tester.tap(find.byKey(const Key('session-card-session-1')));
     await flush(tester);

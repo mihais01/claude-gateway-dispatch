@@ -19,6 +19,7 @@ class DashboardTab extends StatefulWidget {
 
 class _DashboardTabState extends State<DashboardTab> {
   final _searchController = TextEditingController();
+  final Set<String> _collapsedFolders = {};
   _SessionFilter _filter = _SessionFilter.all;
 
   @override
@@ -53,7 +54,9 @@ class _DashboardTabState extends State<DashboardTab> {
   @override
   Widget build(BuildContext context) {
     final controller = AppScope.of(context);
+    final theme = Theme.of(context);
     final sessions = controller.sessions.where(_matches).toList();
+    final folders = _groupSessionsByFolder(sessions);
     final pending = controller.pendingInteractions.length;
     final running = controller.sessions
         .where((session) => session.state == SessionState.running)
@@ -191,21 +194,93 @@ class _DashboardTabState extends State<DashboardTab> {
               ),
             )
           else
-            for (final session in sessions)
+            for (final folder in folders) ...[
               Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: _SessionCard(
-                  session: session,
-                  pending: controller.interactionsForSession(session.id).isNotEmpty,
-                  onTap: () {
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => SessionScreen(sessionId: session.id),
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Card(
+                  key: Key('folder-group-${folder.slug}'),
+                  margin: EdgeInsets.zero,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(16),
+                    onTap: () => setState(() {
+                      if (!_collapsedFolders.add(folder.id)) {
+                        _collapsedFolders.remove(folder.id);
+                      }
+                    }),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
                       ),
-                    );
-                  },
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.folder_outlined,
+                            size: 20,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              folder.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleSmall
+                                  ?.copyWith(fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            key: Key('folder-count-${folder.slug}'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: scheme.surfaceContainerHighest,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              '${folder.sessions.length}',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Icon(
+                            _collapsedFolders.contains(folder.id)
+                                ? Icons.chevron_right
+                                : Icons.expand_more,
+                            size: 20,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               ),
+              if (!_collapsedFolders.contains(folder.id))
+                for (final session in folder.sessions)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: _SessionCard(
+                      session: session,
+                      pending:
+                          controller.interactionsForSession(session.id).isNotEmpty,
+                      onTap: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) =>
+                                SessionScreen(sessionId: session.id),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+            ],
         ],
       ),
     );
@@ -270,9 +345,6 @@ class _SessionCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final showProject = session.title.isNotEmpty &&
-        session.project.isNotEmpty &&
-        session.project != session.title;
     return Card(
       key: Key('session-card-${session.id}'),
       child: InkWell(
@@ -299,14 +371,6 @@ class _SessionCard extends StatelessWidget {
                   SessionStateBadge(session.state),
                 ],
               ),
-              if (showProject) ...[
-                const SizedBox(height: 3),
-                Text(
-                  session.project,
-                  style: theme.textTheme.bodySmall
-                      ?.copyWith(color: scheme.onSurfaceVariant),
-                ),
-              ],
               if (session.cwd.isNotEmpty) ...[
                 const SizedBox(height: 3),
                 Text(
@@ -387,4 +451,69 @@ class _SessionCard extends StatelessWidget {
       ),
     );
   }
+}
+
+class _FolderGroup {
+  _FolderGroup({
+    required this.id,
+    required this.slug,
+    required this.name,
+  });
+
+  final String id;
+  final String slug;
+  final String name;
+  final List<Session> sessions = [];
+}
+
+String _folderSlug(String value) {
+  final slug = value
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+      .replaceAll(RegExp(r'^-+|-+$'), '');
+  return slug.isEmpty ? 'other' : slug;
+}
+
+String _folderNameFor(Session session) {
+  final project = session.project.trim();
+  if (project.isNotEmpty) return project;
+  final parts = session.cwd
+      .trim()
+      .replaceAll('\\', '/')
+      .split('/')
+      .where((part) => part.isNotEmpty)
+      .toList(growable: false);
+  return parts.isEmpty ? 'Other' : parts.last;
+}
+
+List<_FolderGroup> _groupSessionsByFolder(List<Session> sessions) {
+  final groups = <String, _FolderGroup>{};
+  for (final session in sessions) {
+    final name = _folderNameFor(session);
+    final id = name.toLowerCase();
+    final group = groups.putIfAbsent(
+      id,
+      () => _FolderGroup(
+        id: id,
+        slug: _folderSlug(name),
+        name: name,
+      ),
+    );
+    group.sessions.add(session);
+  }
+  final result = groups.values.toList(growable: false);
+  for (final group in result) {
+    group.sessions.sort((a, b) {
+      final byActivity = b.lastActivity.compareTo(a.lastActivity);
+      if (byActivity != 0) return byActivity;
+      return a.id.compareTo(b.id);
+    });
+  }
+  result.sort((a, b) {
+    final byActivity =
+        b.sessions.first.lastActivity.compareTo(a.sessions.first.lastActivity);
+    if (byActivity != 0) return byActivity;
+    return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+  });
+  return result;
 }

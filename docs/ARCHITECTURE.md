@@ -41,7 +41,7 @@ Windows workstation (interactive user session)
 | `prompts.rs` | Prompt API, idempotency, delivery state machine, submitter trait, hook confirmation, timeout-to-uncertain. |
 | `automation.rs` | External command submitter protocol (`crc-uia`), serialized in-process lock, bounded execution/parsing, nonzero-exit/timeout handling. |
 | `notifications.rs` | Notification provider trait + `NtfyProvider`/no-op, privacy-safe message formatting, dedupe/outbox, quiet hours, permission reminders, retries, deep-link builder, settings/session-preference/test handlers. |
-| `api.rs` | REST read APIs, health/database check, SSE/WebSocket streams with resumable cursors, audit listing. |
+| `api.rs` | REST read APIs, health/database check, SSE/WebSocket streams with resumable cursors, audit listing, dashboard HTML, and embedded brand assets (favicon/icons/manifest with `nosniff` and cache headers). |
 | `config.rs` | Defaults, TOML parsing (`deny_unknown_fields`), env overrides, OS directory resolution. |
 | `main.rs` | Startup order, tracing (stdout + daily files), listeners, tickers, graceful shutdown, pool close. |
 | `crates/claude-hooks` | Native hook relay: fast non-blocking forwarding; blocking `PermissionRequest` decision relay with fail-safe local fallback. |

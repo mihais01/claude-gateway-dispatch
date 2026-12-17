@@ -46,9 +46,10 @@ pub use state::{
 pub use titles::refresh_session_titles;
 
 use api::{
-    auth_status, create_pairing_challenge, dashboard, get_conversation, get_interaction,
-    get_prompt, get_session, health, ingest_hook, list_audit, list_devices, list_session_prompts,
-    list_sessions, pair_complete, respond_interaction, revoke_device, sse_events, submit_prompt,
+    apple_touch_icon, auth_status, create_pairing_challenge, dashboard, favicon_ico, favicon_svg,
+    get_conversation, get_interaction, get_prompt, get_session, health, icon_192, icon_512,
+    icon_maskable_512, ingest_hook, list_audit, list_devices, list_session_prompts, list_sessions,
+    pair_complete, respond_interaction, revoke_device, sse_events, submit_prompt, web_manifest,
     ws_events,
 };
 use axum::{
@@ -68,6 +69,13 @@ use std::sync::Arc;
 pub fn build_local_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(dashboard))
+        .route("/favicon.ico", get(favicon_ico))
+        .route("/favicon.svg", get(favicon_svg))
+        .route("/apple-touch-icon.png", get(apple_touch_icon))
+        .route("/icons/icon-192.png", get(icon_192))
+        .route("/icons/icon-512.png", get(icon_512))
+        .route("/icons/icon-maskable-512.png", get(icon_maskable_512))
+        .route("/manifest.webmanifest", get(web_manifest))
         .route("/api/v1/health", get(health))
         .route("/api/v1/auth/status", get(auth_status))
         .route("/api/v1/sessions", get(list_sessions))
@@ -175,6 +183,13 @@ pub fn build_remote_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/", get(dashboard))
+        .route("/favicon.ico", get(favicon_ico))
+        .route("/favicon.svg", get(favicon_svg))
+        .route("/apple-touch-icon.png", get(apple_touch_icon))
+        .route("/icons/icon-192.png", get(icon_192))
+        .route("/icons/icon-512.png", get(icon_512))
+        .route("/icons/icon-maskable-512.png", get(icon_maskable_512))
+        .route("/manifest.webmanifest", get(web_manifest))
         .route("/api/v1/health", get(health))
         .route("/api/v1/pair/complete", post(pair_complete))
         .merge(protected)

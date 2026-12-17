@@ -4,6 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Claude Remote Control</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#f7f6f3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#161514" media="(prefers-color-scheme: dark)">
 <style>
   :root {
     color-scheme: light dark;
@@ -60,7 +66,7 @@
   .wrap { max-width: 1120px; margin: 0 auto; padding: 20px 16px 48px; }
   header.top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
   .brand h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
-  .brand .dot-logo { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); display: inline-block; }
+  .brand .brand-logo { width: 22px; height: 22px; border-radius: 5px; flex: 0 0 auto; display: block; }
   .brand p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
   .header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .pill {
@@ -201,7 +207,7 @@
 <div id="app-view" class="wrap" hidden>
   <header class="top">
     <div class="brand">
-      <h1><span class="dot-logo"></span>Claude Remote Control</h1>
+      <h1><img class="brand-logo" src="/favicon.svg" alt="" width="22" height="22">Claude Remote Control</h1>
       <p>Step 3 demo · remote permissions and prompt submission</p>
     </div>
     <div class="header-right">

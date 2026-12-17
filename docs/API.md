@@ -4,8 +4,8 @@ The machine-readable contract is [docs/openapi.yaml](openapi.yaml), enforced by 
 
 ## Listeners and authentication
 
-- **Local listener** (default `127.0.0.1:8787`, configuration requires a loopback IP:port): local dashboard, local admin APIs, pairing challenge creation (`POST /api/v1/pairing/challenges`), and hook ingestion (`POST /api/v1/hooks/ingest`). Hook ingest also requires a loopback peer address. Local calls do not need device credentials.
-- **Remote listener** (private interface, e.g. Tailscale address; `bind_remote` must be a specific address, not `0.0.0.0`/`[::]`): public `GET /`, `GET /api/v1/health`, `POST /api/v1/pair/complete`. Every other `/api/v1/*` endpoint requires a paired device credential:
+- **Local listener** (default `127.0.0.1:8787`, configuration requires a loopback IP:port): local dashboard and brand assets, local admin APIs, pairing challenge creation (`POST /api/v1/pairing/challenges`), and hook ingestion (`POST /api/v1/hooks/ingest`). Hook ingest also requires a loopback peer address. Local calls do not need device credentials.
+- **Remote listener** (private interface, e.g. Tailscale address; `bind_remote` must be a specific address, not `0.0.0.0`/`[::]`): public `GET /`, dashboard brand assets (`/favicon.ico`, `/favicon.svg`, `/apple-touch-icon.png`, `/icons/icon-192.png`, `/icons/icon-512.png`, `/icons/icon-maskable-512.png`, `/manifest.webmanifest`), `GET /api/v1/health`, `POST /api/v1/pair/complete`. Every other `/api/v1/*` endpoint requires a paired device credential:
   - `Authorization: Bearer <token>` (token returned once by pairing), or
   - `crc_device_token=<token>` HttpOnly `SameSite=Strict` cookie (set by pairing; used by the web dashboard, EventSource, and browser WebSocket).
 - Unauthenticated remote API calls return `401 {"error":"unauthorized"}`.
@@ -19,6 +19,18 @@ The machine-readable contract is [docs/openapi.yaml](openapi.yaml), enforced by 
 3. Success returns `{ "device_id", "device_name", "token_type": "Bearer", "token" }` and sets the cookie. Only the SHA-256 token hash is stored.
 4. Failed attempts are rate limited per IP and globally; excess attempts return `429` with `Retry-After`.
 5. Revoke with `DELETE /api/v1/devices/{id}` (local admin any device; remote device self only). Revocation removes the token, broadcasts a revocation, and terminates that device's active SSE/WebSocket streams.
+
+## Brand assets
+
+Both listeners serve the embedded official icon files (no auth on the remote listener; same-origin middleware still applies when `Origin` is present):
+
+- `GET /favicon.ico` (`image/x-icon`, multi-size 16/32/48)
+- `GET /favicon.svg` (`image/svg+xml`, static vector, no scripts)
+- `GET /apple-touch-icon.png` (`image/png`, 180×180)
+- `GET /icons/icon-192.png`, `GET /icons/icon-512.png`, `GET /icons/icon-maskable-512.png` (`image/png`)
+- `GET /manifest.webmanifest` (`application/manifest+json`, standalone display)
+
+All return `X-Content-Type-Options: nosniff` and `Cache-Control: public, max-age=86400`. Assets are compiled into the backend binary from `assets/branding/`; they are not part of `/api/v1` or `docs/openapi.yaml`.
 
 ## Error format
 
