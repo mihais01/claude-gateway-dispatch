@@ -94,6 +94,189 @@ fn folder_matches(folder: Option<&str>, project: &str) -> bool {
     folder.is_some_and(|value| value.trim().eq_ignore_ascii_case(project.trim()))
 }
 
+fn project_matches(name: &str, projects: &[String]) -> bool {
+    projects
+        .iter()
+        .any(|project| folder_matches(Some(name), project))
+}
+
+fn folder_matches_any(folder: Option<&str>, projects: &[String]) -> bool {
+    folder.is_some_and(|value| project_matches(value, projects))
+}
+
+fn add_project_candidate(candidates: &mut Vec<String>, name: &str) {
+    let name = name.trim();
+    if !name.is_empty()
+        && !candidates
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+    {
+        candidates.push(name.to_string());
+    }
+}
+
+fn cwd_from_transcript(transcript_path: &str, session_id: &str) -> Option<String> {
+    let path = Path::new(transcript_path.trim());
+    if transcript_path.trim().is_empty() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    for (index, line) in reader.lines().map_while(Result::ok).enumerate() {
+        if index > 400 {
+            break;
+        }
+        if !line.contains("\"cwd\"") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(row_session) = value.get("sessionId").and_then(Value::as_str) {
+            if !session_id.trim().is_empty() && row_session != session_id.trim() {
+                continue;
+            }
+        }
+        if let Some(cwd) = value
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+        {
+            return Some(cwd.to_string());
+        }
+    }
+    None
+}
+
+fn remote_origin_url(config_path: &Path) -> Option<String> {
+    let text = fs::read_to_string(config_path).ok()?;
+    let mut in_origin = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            let normalized: String = trimmed
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .flat_map(char::to_lowercase)
+                .collect();
+            in_origin = normalized == "[remote\"origin\"]";
+            continue;
+        }
+        if !in_origin {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("url") {
+            let value = value.trim().trim_matches('"');
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn repo_name_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if let Some((_, rest)) = trimmed.split_once("://") {
+        rest.split_once('/')?.1
+    } else if let Some((_, rest)) = trimmed.split_once(':') {
+        rest
+    } else {
+        trimmed
+    };
+    let last = path.rsplit(['/', '\\']).next()?.trim();
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// Resolves the project label Claude Desktop uses for a session cwd. Claude
+/// Desktop groups git worktree sessions under the main repository's project
+/// name (derived from the main repo's origin remote name, falling back to the
+/// main repo directory name) rather than the worktree directory basename.
+fn git_desktop_project_name(cwd: &Path) -> Option<String> {
+    let mut current: Option<&Path> = Some(cwd);
+    let mut git_dir: Option<PathBuf> = None;
+    while let Some(dir) = current {
+        let dotgit = dir.join(".git");
+        if dotgit.is_file() {
+            let text = fs::read_to_string(&dotgit).ok()?;
+            let line = text
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("gitdir:").map(str::trim))?;
+            let linked = PathBuf::from(line);
+            if linked
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .is_some_and(|name| name.eq_ignore_ascii_case("worktrees"))
+            {
+                git_dir = linked
+                    .parent()
+                    .and_then(|parent| parent.parent())
+                    .map(Path::to_path_buf);
+            } else {
+                git_dir = Some(linked);
+            }
+            break;
+        }
+        if dotgit.is_dir() {
+            git_dir = Some(dotgit);
+            break;
+        }
+        current = dir.parent();
+    }
+    let git_dir = git_dir?;
+    if let Some(url) = remote_origin_url(&git_dir.join("config")) {
+        if let Some(name) = repo_name_from_url(&url) {
+            return Some(name);
+        }
+    }
+    if git_dir
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+    {
+        return git_dir
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .map(|name| name.to_string_lossy().to_string());
+    }
+    None
+}
+
+fn project_candidates(project: &str, cwd: &str, transcript_path: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    add_project_candidate(&mut candidates, project);
+    let mut effective_cwd = cwd.trim().to_string();
+    if effective_cwd.is_empty() {
+        if let Some(from_transcript) = cwd_from_transcript(transcript_path, "") {
+            effective_cwd = from_transcript;
+        }
+    }
+    if !effective_cwd.is_empty() {
+        let cwd_path = Path::new(&effective_cwd);
+        if let Some(name) = cwd_path.file_name().and_then(|name| name.to_str()) {
+            add_project_candidate(&mut candidates, name);
+        }
+        if let Some(name) = git_desktop_project_name(cwd_path) {
+            add_project_candidate(&mut candidates, &name);
+        }
+    }
+    candidates
+}
+
 fn is_status_suffix(suffix: &str) -> bool {
     STATUS_SUFFIXES.contains(&suffix)
 }
@@ -877,7 +1060,7 @@ impl Ui {
     fn scan_sidebar(
         &self,
         window: &IUIAutomationElement,
-        project: &str,
+        projects: &[String],
         expected_title: &str,
     ) -> SidebarLookup {
         let mut lookup = SidebarLookup {
@@ -900,7 +1083,7 @@ impl Ui {
             &sidebar,
             0,
             &mut current_project,
-            project,
+            projects,
             expected_title,
             &mut lookup,
         );
@@ -914,7 +1097,7 @@ impl Ui {
         element: &IUIAutomationElement,
         depth: u32,
         current_project: &mut Option<String>,
-        project: &str,
+        projects: &[String],
         expected_title: &str,
         lookup: &mut SidebarLookup,
     ) {
@@ -932,7 +1115,7 @@ impl Ui {
             if let Some(rest) = name.strip_prefix(NEW_SESSION_PREFIX) {
                 *current_project = Some(rest.trim().to_string());
             }
-            if name.eq_ignore_ascii_case(project.trim()) {
+            if project_matches(&name, projects) {
                 lookup.project_found = true;
                 if let Ok(pattern) = unsafe {
                     element.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
@@ -948,7 +1131,7 @@ impl Ui {
             }
         } else if control_type == UIA_HyperlinkControlTypeId.0 {
             if let Some(active_project) = current_project.as_deref() {
-                if normalize_text(active_project).eq_ignore_ascii_case(&normalize_text(project))
+                if project_matches(active_project, projects)
                     && self.hyperlink_matches(element, expected_title)
                 {
                     lookup.matches.push(element.clone());
@@ -964,7 +1147,7 @@ impl Ui {
                 &child,
                 depth + 1,
                 current_project,
-                project,
+                projects,
                 expected_title,
                 lookup,
             );
@@ -975,12 +1158,16 @@ impl Ui {
         }
     }
 
-    fn expand_project(&self, window: &IUIAutomationElement, project: &str) -> Result<(), String> {
+    fn expand_project(
+        &self,
+        window: &IUIAutomationElement,
+        projects: &[String],
+    ) -> Result<(), String> {
         let document = self.find_main_document(window)?;
         let buttons = self.buttons_in(&document)?;
         for button in buttons {
             let name = bstr_to_string(unsafe { button.CurrentName().unwrap_or_default() });
-            if !name.eq_ignore_ascii_case(project.trim()) {
+            if !project_matches(&name, projects) {
                 continue;
             }
             if let Ok(pattern) = unsafe {
@@ -1004,21 +1191,21 @@ impl Ui {
     fn select_session_in_window(
         &self,
         window: &IUIAutomationElement,
-        project: &str,
+        projects: &[String],
         expected_title: &str,
     ) -> Result<(ActiveView, bool), String> {
         if let Ok(view) = self.inspect_window(window.clone()) {
             if normalize_text(&view.title) == normalize_text(expected_title)
-                && folder_matches(view.folder.as_deref(), project)
+                && folder_matches_any(view.folder.as_deref(), projects)
             {
                 return Ok((view, false));
             }
         }
-        let mut lookup = self.scan_sidebar(window, project, expected_title);
+        let mut lookup = self.scan_sidebar(window, projects, expected_title);
         if lookup.matches.is_empty() && lookup.collapsed {
-            self.expand_project(window, project)?;
+            self.expand_project(window, projects)?;
             thread::sleep(Duration::from_millis(300));
-            lookup = self.scan_sidebar(window, project, expected_title);
+            lookup = self.scan_sidebar(window, projects, expected_title);
         }
         match lookup.matches.len() {
             0 => return Err(
@@ -1046,7 +1233,7 @@ impl Ui {
         loop {
             if let Ok(view) = self.inspect_window(window.clone()) {
                 if normalize_text(&view.title) == normalize_text(expected_title) {
-                    if folder_matches(view.folder.as_deref(), project) {
+                    if folder_matches_any(view.folder.as_deref(), projects) {
                         return Ok((view, true));
                     }
                     return Err(
@@ -1183,6 +1370,7 @@ fn run_inspect() -> (Value, i32) {
 struct SessionArgs {
     session_id: String,
     project: String,
+    cwd: String,
     session_title: String,
     transcript_path: String,
     select: bool,
@@ -1202,7 +1390,7 @@ fn parse_session_args(args: &[String]) -> Result<SessionArgs, String> {
                 parsed.select = true;
                 index += 1;
             }
-            "--session-id" | "--project" | "--session-title" | "--transcript-path"
+            "--session-id" | "--project" | "--cwd" | "--session-title" | "--transcript-path"
             | "--lock-timeout-ms" => {
                 let value = args
                     .get(index + 1)
@@ -1211,6 +1399,7 @@ fn parse_session_args(args: &[String]) -> Result<SessionArgs, String> {
                 match flag {
                     "--session-id" => parsed.session_id = value,
                     "--project" => parsed.project = value,
+                    "--cwd" => parsed.cwd = value,
                     "--session-title" => parsed.session_title = value,
                     "--transcript-path" => parsed.transcript_path = value,
                     "--lock-timeout-ms" => {
@@ -1264,6 +1453,7 @@ fn submit_prompt(args: SessionArgs, prompt: &str) -> (Value, i32) {
             1,
         );
     }
+    let project_candidates = project_candidates(&args.project, &args.cwd, &args.transcript_path);
     let window = match ui.find_window() {
         Ok(window) => window,
         Err(error) => return (json!({"status": "failed", "detail": error}), 1),
@@ -1294,7 +1484,7 @@ fn submit_prompt(args: SessionArgs, prompt: &str) -> (Value, i32) {
     };
     let target_matches = view.as_ref().is_some_and(|view| {
         title_matches(&view.title, &expected_title)
-            && folder_matches(view.folder.as_deref(), &args.project)
+            && folder_matches_any(view.folder.as_deref(), &project_candidates)
     });
     if !target_matches {
         if args.select && title_source == "session-title-fallback" {
@@ -1328,7 +1518,7 @@ fn submit_prompt(args: SessionArgs, prompt: &str) -> (Value, i32) {
                 1,
             );
         }
-        match ui.select_session_in_window(&window, &args.project, &expected_title) {
+        match ui.select_session_in_window(&window, &project_candidates, &expected_title) {
             Ok((selected_view, did_select)) => {
                 view = Some(selected_view);
                 selected = did_select;
@@ -1366,7 +1556,7 @@ fn submit_prompt(args: SessionArgs, prompt: &str) -> (Value, i32) {
             1,
         );
     }
-    if !folder_matches(view.folder.as_deref(), &args.project) {
+    if !folder_matches_any(view.folder.as_deref(), &project_candidates) {
         return (
             json!({
                 "status": "failed",
@@ -1384,7 +1574,7 @@ fn submit_prompt(args: SessionArgs, prompt: &str) -> (Value, i32) {
         Err(error) => return (json!({"status": "failed", "detail": error}), 1),
     };
     if !title_matches(&view.title, &expected_title)
-        || !folder_matches(view.folder.as_deref(), &args.project)
+        || !folder_matches_any(view.folder.as_deref(), &project_candidates)
     {
         return (
             json!({
@@ -1575,16 +1765,18 @@ fn resolve_session_output(args: &SessionArgs) -> (Value, i32) {
         Err(error) => return (json!({"status": "failed", "detail": error}), 1),
     };
     let minimized = is_window_minimized(&window);
+    let project_candidates = project_candidates(&args.project, &args.cwd, &args.transcript_path);
     let active = ui.inspect_window(window.clone()).ok();
     let active_matches = active.as_ref().is_some_and(|view| {
         title_matches(&view.title, &expected_title)
-            && folder_matches(view.folder.as_deref(), &args.project)
+            && folder_matches_any(view.folder.as_deref(), &project_candidates)
     });
-    let lookup = ui.scan_sidebar(&window, &args.project, &expected_title);
+    let lookup = ui.scan_sidebar(&window, &project_candidates, &expected_title);
     let payload = json!({
         "status": "ok",
         "session_id": args.session_id,
         "project": args.project,
+        "project_candidates": project_candidates,
         "expected_title": expected_title,
         "title_source": title_source,
         "active_matches": active_matches,
@@ -1649,7 +1841,8 @@ fn select_session_output(args: &SessionArgs) -> (Value, i32) {
             1,
         );
     }
-    match ui.select_session_in_window(&window, &args.project, &expected_title) {
+    let project_candidates = project_candidates(&args.project, &args.cwd, &args.transcript_path);
+    match ui.select_session_in_window(&window, &project_candidates, &expected_title) {
         Ok((view, selected)) => (
             json!({
                 "status": "ok",
@@ -1677,9 +1870,9 @@ fn select_session_output(args: &SessionArgs) -> (Value, i32) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = args.first().map(String::as_str) else {
-        eprintln!("usage: crc-uia submit-prompt --session-id <id> --project <name> --session-title <title> [--transcript-path <path>] [--select]");
-        eprintln!("       crc-uia select-session --session-id <id> --project <name> [--transcript-path <path>] [--session-title <title>]");
-        eprintln!("       crc-uia resolve-session --session-id <id> --project <name> [--transcript-path <path>] [--session-title <title>]");
+        eprintln!("usage: crc-uia submit-prompt --session-id <id> --project <name> --session-title <title> [--cwd <path>] [--transcript-path <path>] [--select]");
+        eprintln!("       crc-uia select-session --session-id <id> --project <name> [--cwd <path>] [--transcript-path <path>] [--session-title <title>]");
+        eprintln!("       crc-uia resolve-session --session-id <id> --project <name> [--cwd <path>] [--transcript-path <path>] [--session-title <title>]");
         eprintln!("       crc-uia inspect");
         eprintln!("       crc-uia self-check");
         std::process::exit(2);
@@ -1861,6 +2054,8 @@ mod tests {
             "s1".to_string(),
             "--project".to_string(),
             "proj".to_string(),
+            "--cwd".to_string(),
+            r"C:\work\proj".to_string(),
             "--session-title".to_string(),
             "Title".to_string(),
             "--transcript-path".to_string(),
@@ -1872,6 +2067,7 @@ mod tests {
         let parsed = parse_session_args(&args).unwrap();
         assert_eq!(parsed.session_id, "s1");
         assert_eq!(parsed.project, "proj");
+        assert_eq!(parsed.cwd, r"C:\work\proj");
         assert_eq!(parsed.session_title, "Title");
         assert_eq!(parsed.transcript_path, "C:/tmp/s1.jsonl");
         assert!(parsed.select);
@@ -1928,5 +2124,55 @@ mod tests {
         assert!(folder_matches(Some("Demo-Project"), "demo-project"));
         assert!(!folder_matches(Some("other"), "demo-project"));
         assert!(!folder_matches(None, "demo-project"));
+        let projects = vec!["demo-project".to_string(), "Dotfiles".to_string()];
+        assert!(folder_matches_any(Some("dotfiles"), &projects));
+        assert!(folder_matches_any(Some("demo-project"), &projects));
+        assert!(!folder_matches_any(Some("other"), &projects));
+    }
+
+    #[test]
+    fn derives_repo_names_from_remote_urls() {
+        assert_eq!(
+            repo_name_from_url("https://github.com/example/dotfiles.git").as_deref(),
+            Some("dotfiles")
+        );
+        assert_eq!(
+            repo_name_from_url("host.invalid:owner/dotfiles.git").as_deref(),
+            Some("dotfiles")
+        );
+        assert_eq!(
+            repo_name_from_url("C:/Users/demo/dotfiles/").as_deref(),
+            Some("dotfiles")
+        );
+        assert_eq!(repo_name_from_url(""), None);
+        assert_eq!(repo_name_from_url("https://example.invalid/"), None);
+    }
+
+    #[test]
+    fn worktree_project_candidates_include_main_repo_name() {
+        let dir = temp_dir("worktree");
+        let main = dir.join("main-repo");
+        let git_dir = main.join(".git");
+        let linked_git_dir = git_dir.join("worktrees").join("wt");
+        fs::create_dir_all(&linked_git_dir).unwrap();
+        fs::write(
+            git_dir.join("config"),
+            "[remote \"origin\"]\n\turl = https://example.invalid/owner/dotfiles.git\n",
+        )
+        .unwrap();
+        let worktree = dir.join("worktrees").join("random-input-box-27e54e");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", linked_git_dir.display()),
+        )
+        .unwrap();
+        let candidates =
+            project_candidates("random-input-box-27e54e", worktree.to_str().unwrap(), "");
+        assert!(candidates
+            .iter()
+            .any(|name| name == "random-input-box-27e54e"));
+        assert!(candidates.iter().any(|name| name == "dotfiles"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

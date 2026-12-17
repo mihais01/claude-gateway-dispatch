@@ -112,6 +112,9 @@ impl PromptSubmitter for CommandPromptSubmitter {
                     .arg("--transcript-path")
                     .arg(&request.transcript_path);
             }
+            if !request.cwd.trim().is_empty() {
+                command.arg("--cwd").arg(&request.cwd);
+            }
             let mut child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

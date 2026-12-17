@@ -26,6 +26,7 @@ pub struct PromptSubmissionRequest {
     pub project: String,
     pub session_title: String,
     pub transcript_path: String,
+    pub cwd: String,
     pub prompt: String,
 }
 
@@ -269,10 +270,11 @@ async fn run_prompt_submission(state: Arc<AppState>, prompt_id: String) {
                 s.project.clone(),
                 s.title.clone(),
                 s.transcript_path.clone(),
+                s.cwd.clone(),
             )
         })
     };
-    let Some((session_state, project, session_title, transcript_path)) = target else {
+    let Some((session_state, project, session_title, transcript_path, cwd)) = target else {
         fail_prompt(&state, &prompt_id, "session no longer exists").await;
         return;
     };
@@ -294,6 +296,7 @@ async fn run_prompt_submission(state: Arc<AppState>, prompt_id: String) {
         project,
         session_title,
         transcript_path,
+        cwd,
         prompt: sending.prompt.clone(),
     };
     let outcome = state.submitter.submit(request).await;

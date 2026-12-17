@@ -14,6 +14,7 @@ fn request() -> PromptSubmissionRequest {
         project: "demo-project".to_string(),
         session_title: "Demo title".to_string(),
         transcript_path: String::new(),
+        cwd: String::new(),
         prompt: "hello from test".to_string(),
     }
 }
@@ -125,6 +126,7 @@ echo {{"status":"submitted","detail":"ok"}}"#,
     );
     let mut req = request();
     req.transcript_path = r"C:\work\demo\session.jsonl".to_string();
+    req.cwd = r"C:\work\demo".to_string();
     let out = CommandPromptSubmitter::new(script, Duration::from_secs(5))
         .submit(req)
         .await
@@ -137,6 +139,7 @@ echo {{"status":"submitted","detail":"ok"}}"#,
     assert!(args.contains("--session-title \"Demo title\""));
     assert!(args.contains("--select"));
     assert!(args.contains(r"--transcript-path C:\work\demo\session.jsonl"));
+    assert!(args.contains(r"--cwd C:\work\demo"));
     let _ = fs::remove_dir_all(&dir);
 }
 

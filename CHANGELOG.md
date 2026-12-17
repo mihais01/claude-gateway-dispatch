@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Worktree sessions now map to Claude Desktop's main-repository project label: backend passes session `cwd`, `crc-uia` derives project candidates from the worktree basename and main git repo origin name, and sidebar/active-folder matching accepts those candidates while still requiring a unique title match. Fixes remote prompt failure (`target session was not found in the Claude Desktop sidebar`) for `git worktree` sessions grouped under a repo project.
 - Revoked device tokens no longer become valid again after backend restart (revocation persisted before broadcast, update-only last_seen, persisted eviction, audit); concurrent pairing bursts can no longer bypass rate limits; stale pending interactions are cancelled when the session advances/stops/ends; duplicate/expired/ambiguous UIA targets fail closed; `crc-hook` rejects extra/escalating decision fields and overflow-prone chunked responses; automation adapter rejects nonzero-exit `"submitted"` output and kills timed-out children; ntfy retry backoff matches documented exponential behavior.
 
 ### Changed
