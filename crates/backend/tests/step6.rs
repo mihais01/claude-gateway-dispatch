@@ -900,15 +900,13 @@ async fn ntfy_provider_sends_expected_json_and_auth_headers() {
         .unwrap();
     assert_eq!(receipt.provider_id.as_deref(), Some("ntfy-123"));
     let raw = captured.lock().unwrap().clone();
-    assert!(
-        raw.starts_with("POST /crc_topic HTTP/1.1"),
-        "request line: {raw}"
-    );
+    assert!(raw.starts_with("POST / HTTP/1.1"), "request line: {raw}");
     let lower = raw.to_ascii_lowercase();
     assert!(lower.contains("authorization: bearer secret-token"));
     assert!(lower.contains("content-type: application/json"));
     let body = raw.split("\r\n\r\n").nth(1).unwrap();
     let json: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(json["topic"], "crc_topic");
     assert_eq!(json["title"], "Permission needed");
     assert_eq!(json["message"], "Claude needs permission to use Bash.");
     assert_eq!(json["priority"], 5);

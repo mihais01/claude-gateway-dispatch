@@ -66,7 +66,7 @@ See ADR 0001 (hook interaction protocol), ADR 0002 (UIA/transcripts), ADR 0003 (
 See ADR 0005 and [NOTIFICATIONS.md](NOTIFICATIONS.md).
 
 - Hook, interaction, and recovery code paths call `notifications` helpers (permission requested/expired, turn/task completed, session failed/disconnected). A candidate is filtered by settings, per-session prefs, quiet hours, and dedupe key, then written to `notification_outbox` as `PENDING` (or `SUPPRESSED` with a reason) before any network call.
-- Delivery runs asynchronously through the `NotificationProvider` trait. `NtfyProvider` posts JSON (`title`, `message`, `priority`, `tags`, optional `click`/`actions`) to `{ntfy_url}/{ntfy_topic}` with Bearer or Basic auth; failures retry with exponential backoff up to `notification_max_attempts`, then mark `FAILED` and audit `notification.failed`. Transport errors omit the URL/topic.
+- Delivery runs asynchronously through the `NotificationProvider` trait. `NtfyProvider` posts JSON (`topic`, `title`, `message`, `priority`, `tags`, optional `click`/`actions`) to the `ntfy_url` server root (ntfy JSON publish format) with Bearer or Basic auth; failures retry with exponential backoff up to `notification_max_attempts`, then mark `FAILED` and audit `notification.failed`. Transport errors omit the URL/topic.
 - Permission requests schedule a reminder timer keyed by interaction ID; resolution, expiry, and session mute cancel it. Pending outbox rows resume after restart.
 - Deep links (`claude-remote-control://session/<id>?interaction=<id>`) are navigation-only; the phone still authenticates and reads server state.
 

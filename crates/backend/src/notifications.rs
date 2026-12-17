@@ -158,8 +158,11 @@ impl NotificationProvider for NtfyProvider {
         message: NotificationMessage,
     ) -> Pin<Box<dyn Future<Output = Result<NotificationReceipt, String>> + Send + 'a>> {
         Box::pin(async move {
-            let url = format!("{}/{}", self.base_url, self.topic);
             let mut body = Map::new();
+            // ntfy parses publish JSON only when posted to the server root and
+            // the target topic is carried in the body. Posting JSON to
+            // `{base}/{topic}` publishes the serialized JSON as plain text.
+            body.insert("topic".into(), json!(self.topic));
             body.insert("title".into(), json!(message.title));
             body.insert("message".into(), json!(message.body));
             body.insert("priority".into(), json!(message.priority.as_u8()));
@@ -172,7 +175,7 @@ impl NotificationProvider for NtfyProvider {
             }
             let mut request = self
                 .client
-                .post(&url)
+                .post(&self.base_url)
                 .header("accept", "application/json")
                 .json(&Value::Object(body));
             request = match &self.auth {
