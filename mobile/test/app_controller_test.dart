@@ -419,4 +419,72 @@ void main() {
     expect(harness.credentials.tokens, isNotEmpty);
     harness.controller.dispose();
   });
+  test('notification settings sync, session prefs, and test delivery', () async {
+    final backend = FakeBackend()..sessions = [makeSession()];
+    final harness = ControllerHarness(backend: backend);
+    harness.build();
+    await harness.controller.init();
+    await harness.controller.pair(baseUrl: backend.baseUrl, code: 'ABCD-EFGH', deviceName: 'Phone');
+    await settle();
+
+    expect(harness.controller.notificationServerState?.providerConfigured, isTrue);
+    expect(harness.controller.notificationServerState?.provider, 'capture');
+
+    await harness.controller.setNotificationPreferences(
+      const NotificationPreferences(
+        privacySafeContent: false,
+        includeProjectName: true,
+        quietHoursEnabled: true,
+        quietHoursStartMinutes: 120,
+        quietHoursEndMinutes: 300,
+      ),
+    );
+    expect(backend.notificationSettings['privacy_safe_content'], false);
+    expect(backend.notificationSettings['include_project_name'], true);
+    expect(backend.notificationSettings['quiet_hours_enabled'], true);
+    expect(backend.notificationSettings['quiet_hours_start_minutes'], 120);
+    expect(backend.notificationSettings['quiet_hours_end_minutes'], 300);
+
+    final prefs = await harness.controller.updateSessionNotificationPrefs(
+      'session-1',
+      muted: true,
+      remindersEnabled: false,
+    );
+    expect(prefs.muted, isTrue);
+    expect(harness.controller.sessionNotificationPrefsFor('session-1').muted, isTrue);
+    expect(harness.controller.sessionNotificationPrefsFor('session-1').remindersEnabled, isFalse);
+    expect(backend.sessionNotificationPrefs['session-1']?['muted'], isTrue);
+    expect(backend.sessionNotificationPrefs['session-1']?['reminders_enabled'], isFalse);
+
+    await harness.controller.sendTestNotification();
+    expect(backend.testNotificationCalls, 1);
+    expect(harness.controller.sendingTestNotification, isFalse);
+
+    backend.failTestNotification = true;
+    await expectLater(
+      harness.controller.sendTestNotification(),
+      throwsA(isA<ApiException>().having((e) => e.statusCode, 'status', 502)),
+    );
+    expect(harness.controller.sendingTestNotification, isFalse);
+    harness.controller.dispose();
+  });
+
+  test('unconfigured notification provider is surfaced and test send fails cleanly', () async {
+    final backend = FakeBackend()
+      ..notificationProviderConfigured = false
+      ..sessions = [makeSession()];
+    final harness = ControllerHarness(backend: backend);
+    harness.build();
+    await harness.controller.init();
+    await harness.controller.pair(baseUrl: backend.baseUrl, code: 'ABCD-EFGH', deviceName: 'Phone');
+    await settle();
+    expect(harness.controller.notificationServerState?.providerConfigured, isFalse);
+    expect(harness.controller.notificationServerState?.enabled, isFalse);
+    await expectLater(
+      harness.controller.sendTestNotification(),
+      throwsA(isA<ApiException>().having((e) => e.code, 'code', 'provider_not_configured')),
+    );
+    harness.controller.dispose();
+  });
+
 }

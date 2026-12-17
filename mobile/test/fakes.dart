@@ -248,6 +248,22 @@ class FakeBackend {
   int pairCalls = 0;
   int _promptCounter = 0;
 
+  bool notificationProviderConfigured = true;
+  String notificationProvider = 'capture';
+  final Map<String, dynamic> notificationSettings = {
+    'enabled': true,
+    'privacy_safe_content': true,
+    'include_project_name': false,
+    'quiet_hours_enabled': false,
+    'quiet_hours_start_minutes': 1320,
+    'quiet_hours_end_minutes': 420,
+    'quiet_hours_bypass_urgent': true,
+    'permission_reminder_ms': 60000,
+  };
+  final Map<String, Map<String, bool>> sessionNotificationPrefs = {};
+  int testNotificationCalls = 0;
+  bool failTestNotification = false;
+
   http.Client client() => MockClient(handle);
 
   Future<http.Response> handle(http.Request request) => _handle(request);
@@ -460,6 +476,68 @@ class FakeBackend {
       }
       return _json({'error': 'prompt_not_found', 'message': 'prompt not found'}, 404);
     }
+    if (method == 'GET' && path == '/api/v1/notifications/settings') {
+      return _json(_notificationSettingsResponse());
+    }
+    if (method == 'PUT' && path == '/api/v1/notifications/settings') {
+      final body = _decode(request.body);
+      for (final key in [
+        'enabled',
+        'privacy_safe_content',
+        'include_project_name',
+        'quiet_hours_enabled',
+        'quiet_hours_start_minutes',
+        'quiet_hours_end_minutes',
+        'quiet_hours_bypass_urgent',
+        'permission_reminder_ms',
+      ]) {
+        if (body.containsKey(key)) notificationSettings[key] = body[key];
+      }
+      return _json(_notificationSettingsResponse());
+    }
+    final sessionNotificationsMatch =
+        RegExp(r'^/api/v1/sessions/([^/]+)/notifications$').firstMatch(path);
+    if (method == 'PUT' && sessionNotificationsMatch != null) {
+      final sessionId = Uri.decodeComponent(sessionNotificationsMatch.group(1)!);
+      if (!sessions.any((session) => session.id == sessionId)) {
+        return _json({'error': 'session_not_found', 'message': 'session not found'}, 404);
+      }
+      final body = _decode(request.body);
+      final prefs = {
+        'muted': body['muted'] == true,
+        'reminders_enabled': body['reminders_enabled'] != false,
+      };
+      sessionNotificationPrefs[sessionId] = prefs;
+      return _json({
+        'session': {
+          'session_id': sessionId,
+          'muted': prefs['muted'],
+          'reminders_enabled': prefs['reminders_enabled'],
+        },
+      });
+    }
+    if (method == 'POST' && path == '/api/v1/notifications/test') {
+      testNotificationCalls++;
+      if (!notificationProviderConfigured) {
+        return _json({
+          'error': 'provider_not_configured',
+          'message': 'Configure ntfy_url and ntfy_topic on the workstation',
+        }, 409);
+      }
+      if (failTestNotification) {
+        return _json({
+          'error': 'notification_delivery_failed',
+          'message': 'simulated delivery failure',
+        }, 502);
+      }
+      return _json({
+        'ok': true,
+        'notification': {'id': 'test-1', 'kind': 'test', 'status': 'SENT'},
+      });
+    }
+    if (method == 'GET' && path == '/api/v1/notifications') {
+      return _json({'notifications': []});
+    }
     if (method == 'GET' && path == '/api/v1/devices') {
       return _json({
         'devices': devices
@@ -482,6 +560,22 @@ class FakeBackend {
       return _json({'audit': []});
     }
     return _json({'error': 'not_found', 'message': 'not found'}, 404);
+  }
+
+  Map<String, dynamic> _notificationSettingsResponse() {
+    return {
+      'provider': notificationProvider,
+      'provider_configured': notificationProviderConfigured,
+      'enabled': notificationProviderConfigured && notificationSettings['enabled'] != false,
+      'settings': notificationSettings,
+      'sessions': sessionNotificationPrefs.entries
+          .map((entry) => {
+                'session_id': entry.key,
+                'muted': entry.value['muted'] ?? false,
+                'reminders_enabled': entry.value['reminders_enabled'] ?? true,
+              })
+          .toList(),
+    };
   }
 
   bool _authorized(http.Request request) {

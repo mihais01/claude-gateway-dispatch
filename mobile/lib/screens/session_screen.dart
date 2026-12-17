@@ -132,6 +132,83 @@ class _SessionScreenState extends State<SessionScreen> {
     }
   }
 
+  Future<void> _showSessionNotificationSheet(Session session) async {
+    final controller = _controller;
+    if (controller == null) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            final prefs = controller.sessionNotificationPrefsFor(session.id);
+            Future<void> update({bool? muted, bool? reminders}) async {
+              try {
+                await controller.updateSessionNotificationPrefs(
+                  session.id,
+                  muted: muted ?? prefs.muted,
+                  remindersEnabled: reminders ?? prefs.remindersEnabled,
+                );
+                if (sheetContext.mounted) setSheetState(() {});
+                if (mounted) setState(() {});
+              } on ApiException catch (error) {
+                if (sheetContext.mounted && !error.isUnauthorized) {
+                  ScaffoldMessenger.of(sheetContext).showSnackBar(
+                    SnackBar(content: Text(error.message)),
+                  );
+                }
+              }
+            }
+
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Notifications for this session',
+                      style: Theme.of(context)
+                          .textTheme
+                          .titleMedium
+                          ?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      session.title.isEmpty ? session.id : session.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                    ),
+                    const SizedBox(height: 8),
+                    SwitchListTile(
+                      key: const Key('session-mute-switch'),
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Mute notifications for this session'),
+                      subtitle: const Text('Suppresses all notifications, including permissions'),
+                      value: prefs.muted,
+                      onChanged: (value) => update(muted: value),
+                    ),
+                    SwitchListTile(
+                      key: const Key('session-reminders-switch'),
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Permission reminders'),
+                      subtitle: const Text('Remind me if a permission request stays unanswered'),
+                      value: prefs.remindersEnabled,
+                      onChanged: prefs.muted ? null : (value) => update(reminders: value),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final controller = AppScope.of(context);
@@ -171,6 +248,18 @@ class _SessionScreenState extends State<SessionScreen> {
             ),
           ],
         ),
+        actions: [
+          IconButton(
+            key: const Key('session-notifications-btn'),
+            tooltip: 'Session notifications',
+            icon: Icon(
+              controller.sessionNotificationPrefsFor(session.id).muted
+                  ? Icons.notifications_off_outlined
+                  : Icons.notifications_outlined,
+            ),
+            onPressed: () => _showSessionNotificationSheet(session),
+          ),
+        ],
       ),
       body: Column(
         children: [

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -5,8 +7,27 @@ import 'package:claude_remote_control/app.dart';
 import 'package:claude_remote_control/controllers/app_controller.dart';
 import 'package:claude_remote_control/models/models.dart';
 import 'package:claude_remote_control/screens/permission_screen.dart';
+import 'package:claude_remote_control/services/deep_links.dart';
 
 import 'fakes.dart';
+
+class FakeDeepLinkService implements DeepLinkService {
+  final _controller = StreamController<Uri>.broadcast();
+  Uri? initialLink;
+
+  void emit(Uri uri) => _controller.add(uri);
+
+  @override
+  Future<Uri?> getInitialLink() async => initialLink;
+
+  @override
+  Stream<Uri> get links => _controller.stream;
+
+  @override
+  Future<void> dispose() async {
+    if (!_controller.isClosed) await _controller.close();
+  }
+}
 
 class TestEnv {
   TestEnv({
@@ -81,14 +102,21 @@ Future<void> flush(WidgetTester tester, [int totalMs = 500]) async {
   }
 }
 
-Future<void> pumpApp(WidgetTester tester, AppController controller) async {
+Future<void> pumpApp(
+  WidgetTester tester,
+  AppController controller, {
+  DeepLinkService? deepLinks,
+}) async {
   tester.view.physicalSize = const Size(430, 932);
   tester.view.devicePixelRatio = 1.0;
   addTearDown(() {
     tester.view.resetPhysicalSize();
     tester.view.resetDevicePixelRatio();
   });
-  await tester.pumpWidget(CrcApp(controller: controller));
+  await tester.pumpWidget(CrcApp(
+    controller: controller,
+    deepLinks: deepLinks ?? FakeDeepLinkService(),
+  ));
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 50));
 }
@@ -494,6 +522,16 @@ void main() {
     expect(env.controller.themeMode, ThemeMode.dark);
     expect(tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode, ThemeMode.dark);
 
+    final messenger = tester.state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger));
+    messenger.clearSnackBars();
+    await tester.pump();
+    await scrollTo(tester, find.byKey(const Key('notify-send-test')), const Key('settings-list'));
+    expect(find.byKey(const Key('notify-provider-status')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('notify-send-test')));
+    await flush(tester, 500);
+    expect(backend.testNotificationCalls, 1);
+    expect(find.text('Test notification sent'), findsOneWidget);
+
     await scrollTo(tester, find.byKey(const Key('notify-privacy-safe')), const Key('settings-list'));
     await tester.tap(find.byKey(const Key('notify-privacy-safe')));
     await tester.pump();
@@ -522,4 +560,49 @@ void main() {
     expect(env.controller.draftFor('session-1'), 'keep this draft');
     await closeApp(tester, env.controller);
   });
+  testWidgets('session notification sheet toggles per-session preferences', (tester) async {
+    final backend = FakeBackend()..sessions = [makeSession(id: 'session-1', title: 'Mute me')];
+    final env = await createReadyEnv(backend: backend);
+    await pumpApp(tester, env.controller);
+    await tester.tap(find.byKey(const Key('session-card-session-1')));
+    await flush(tester);
+    await tester.tap(find.byKey(const Key('session-notifications-btn')));
+    await flush(tester);
+    expect(find.text('Notifications for this session'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('session-mute-switch')));
+    await flush(tester);
+    expect(backend.sessionNotificationPrefs['session-1']?['muted'], isTrue);
+    expect(env.controller.sessionNotificationPrefsFor('session-1').muted, isTrue);
+
+    await tester.tap(find.byKey(const Key('session-mute-switch')));
+    await flush(tester);
+    expect(backend.sessionNotificationPrefs['session-1']?['muted'], isFalse);
+    await tester.tap(find.byKey(const Key('session-reminders-switch')));
+    await flush(tester);
+    expect(backend.sessionNotificationPrefs['session-1']?['reminders_enabled'], isFalse);
+    await closeApp(tester, env.controller);
+  });
+
+  testWidgets('deep link opens session and pending permission screen', (tester) async {
+    final backend = FakeBackend()
+      ..sessions = [makeSession(id: 'session-1', title: 'Deep linked task')]
+      ..interactions = [makeInteraction(id: 'interaction-1', sessionId: 'session-1')];
+    final env = await createReadyEnv(backend: backend);
+    final links = FakeDeepLinkService();
+    await pumpApp(tester, env.controller, deepLinks: links);
+    links.emit(
+      Uri.parse('claude-remote-control://session/session-1?interaction=interaction-1'),
+    );
+    await tester.pump();
+    await flush(tester, 700);
+    await flush(tester, 300);
+    expect(find.text('Permission request'), findsOneWidget);
+    expect(find.text('cargo test'), findsWidgets);
+    tester.state<NavigatorState>(find.byType(Navigator).first).pop();
+    await flush(tester);
+    expect(find.text('Latest exchange'), findsOneWidget);
+    await closeApp(tester, env.controller);
+  });
+
 }

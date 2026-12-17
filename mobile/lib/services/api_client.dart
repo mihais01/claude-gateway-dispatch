@@ -301,6 +301,66 @@ class ApiClient {
     );
   }
 
+  Future<NotificationServerState> getNotificationSettings() async {
+    final data = _mapOf(await _json('GET', '/api/v1/notifications/settings'));
+    return NotificationServerState.fromJson(data);
+  }
+
+  Future<NotificationServerState> updateNotificationSettings({
+    bool? privacySafeContent,
+    bool? includeProjectName,
+    bool? quietHoursEnabled,
+    int? quietHoursStartMinutes,
+    int? quietHoursEndMinutes,
+    int? permissionReminderMs,
+  }) async {
+    final body = <String, dynamic>{};
+    if (privacySafeContent != null) body['privacy_safe_content'] = privacySafeContent;
+    if (includeProjectName != null) body['include_project_name'] = includeProjectName;
+    if (quietHoursEnabled != null) body['quiet_hours_enabled'] = quietHoursEnabled;
+    if (quietHoursStartMinutes != null) {
+      body['quiet_hours_start_minutes'] = quietHoursStartMinutes;
+    }
+    if (quietHoursEndMinutes != null) {
+      body['quiet_hours_end_minutes'] = quietHoursEndMinutes;
+    }
+    if (permissionReminderMs != null) body['permission_reminder_ms'] = permissionReminderMs;
+    final data = _mapOf(await _json('PUT', '/api/v1/notifications/settings', body: body));
+    return NotificationServerState.fromJson({
+      ...data,
+      'sessions': data['sessions'] ?? const [],
+    });
+  }
+
+  Future<SessionNotificationPrefs> updateSessionNotificationPrefs({
+    required String sessionId,
+    required bool muted,
+    required bool remindersEnabled,
+  }) async {
+    final data = _mapOf(await _json(
+      'PUT',
+      '/api/v1/sessions/${Uri.encodeComponent(sessionId)}/notifications',
+      body: {'muted': muted, 'reminders_enabled': remindersEnabled},
+    ));
+    return SessionNotificationPrefs.fromJson(_mapOf(data['session']));
+  }
+
+  Future<void> sendTestNotification() async {
+    await _json('POST', '/api/v1/notifications/test');
+  }
+
+  Future<List<Map<String, dynamic>>> getNotifications({int limit = 50}) async {
+    final data = _mapOf(await _json(
+      'GET',
+      '/api/v1/notifications',
+      query: {'limit': limit.clamp(1, 200).toString()},
+    ));
+    return _listOf(data['notifications'])
+        .whereType<Map>()
+        .map((item) => _mapOf(item))
+        .toList(growable: false);
+  }
+
   Future<List<PublicDevice>> getDevices() async {
     final data = _mapOf(await _json('GET', '/api/v1/devices'));
     return _listOf(data['devices'])

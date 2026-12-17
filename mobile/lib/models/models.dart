@@ -638,3 +638,101 @@ class NotificationPreferences {
     );
   }
 }
+
+class ServerNotificationSettings {
+  const ServerNotificationSettings({
+    required this.enabled,
+    required this.privacySafeContent,
+    required this.includeProjectName,
+    required this.quietHoursEnabled,
+    required this.quietHoursStartMinutes,
+    required this.quietHoursEndMinutes,
+    required this.quietHoursBypassUrgent,
+    required this.permissionReminderMs,
+  });
+
+  final bool enabled;
+  final bool privacySafeContent;
+  final bool includeProjectName;
+  final bool quietHoursEnabled;
+  final int quietHoursStartMinutes;
+  final int quietHoursEndMinutes;
+  final bool quietHoursBypassUrgent;
+  final int permissionReminderMs;
+
+  factory ServerNotificationSettings.fromJson(Map<String, dynamic> json) {
+    return ServerNotificationSettings(
+      enabled: json['enabled'] != false,
+      privacySafeContent: json['privacy_safe_content'] != false,
+      includeProjectName: json['include_project_name'] == true,
+      quietHoursEnabled: json['quiet_hours_enabled'] == true,
+      quietHoursStartMinutes: _intOf(json['quiet_hours_start_minutes'], 22 * 60),
+      quietHoursEndMinutes: _intOf(json['quiet_hours_end_minutes'], 7 * 60),
+      quietHoursBypassUrgent: json['quiet_hours_bypass_urgent'] != false,
+      permissionReminderMs: _intOf(json['permission_reminder_ms'], 60000),
+    );
+  }
+}
+
+class SessionNotificationPrefs {
+  const SessionNotificationPrefs({
+    required this.sessionId,
+    required this.muted,
+    required this.remindersEnabled,
+  });
+
+  final String sessionId;
+  final bool muted;
+  final bool remindersEnabled;
+
+  factory SessionNotificationPrefs.fromJson(Map<String, dynamic> json) {
+    return SessionNotificationPrefs(
+      sessionId: _stringOf(json['session_id']),
+      muted: json['muted'] == true,
+      remindersEnabled: json['reminders_enabled'] != false,
+    );
+  }
+
+  factory SessionNotificationPrefs.defaults(String sessionId) {
+    return SessionNotificationPrefs(
+      sessionId: sessionId,
+      muted: false,
+      remindersEnabled: true,
+    );
+  }
+}
+
+class NotificationServerState {
+  const NotificationServerState({
+    required this.provider,
+    required this.providerConfigured,
+    required this.enabled,
+    required this.settings,
+    required this.sessions,
+  });
+
+  final String provider;
+  final bool providerConfigured;
+  final bool enabled;
+  final ServerNotificationSettings settings;
+  final Map<String, SessionNotificationPrefs> sessions;
+
+  factory NotificationServerState.fromJson(Map<String, dynamic> json) {
+    final settingsMap = _mapOf(json['settings']) ?? const <String, dynamic>{};
+    final sessions = <String, SessionNotificationPrefs>{};
+    for (final item in _listOf(json['sessions'])) {
+      if (item is Map) {
+        final map = item.map((key, value) => MapEntry(key.toString(), value));
+        final prefs = SessionNotificationPrefs.fromJson(map);
+        if (prefs.sessionId.isNotEmpty) sessions[prefs.sessionId] = prefs;
+      }
+    }
+    return NotificationServerState(
+      provider: _stringOf(json['provider'], 'none'),
+      providerConfigured: json['provider_configured'] == true,
+      enabled: json['enabled'] == true,
+      settings: ServerNotificationSettings.fromJson(settingsMap),
+      sessions: sessions,
+    );
+  }
+}

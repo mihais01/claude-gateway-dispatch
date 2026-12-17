@@ -78,6 +78,10 @@ class AppController extends ChangeNotifier {
   final Set<int> _eventSeqs = {};
   final Map<String, List<PromptRecord>> _promptsBySession = {};
   final Map<String, String> _drafts = {};
+  NotificationServerState? _notificationServerState;
+  final Map<String, SessionNotificationPrefs> _sessionNotificationPrefs = {};
+  bool _sendingTestNotification = false;
+  String? _notificationSyncError;
   HealthStatus? _health;
   AuthStatus? _auth;
   int _cursor = 0;
@@ -112,6 +116,15 @@ class AppController extends ChangeNotifier {
   int get cursor => _cursor;
   ThemeMode get themeMode => _themeMode;
   NotificationPreferences get notificationPreferences => _notificationPreferences;
+  NotificationServerState? get notificationServerState => _notificationServerState;
+  Map<String, SessionNotificationPrefs> get sessionNotificationPrefsMap =>
+      Map.unmodifiable(_sessionNotificationPrefs);
+  bool get sendingTestNotification => _sendingTestNotification;
+  String? get notificationSyncError => _notificationSyncError;
+
+  SessionNotificationPrefs sessionNotificationPrefsFor(String sessionId) =>
+      _sessionNotificationPrefs[sessionId] ??
+      SessionNotificationPrefs.defaults(sessionId);
   bool get isPairing => _pairingInProgress;
   bool _pairingInProgress = false;
 
@@ -275,6 +288,9 @@ class AppController extends ChangeNotifier {
     _cursor = 0;
     _backgroundError = null;
     _authMessage = null;
+    _notificationServerState = null;
+    _sessionNotificationPrefs.clear();
+    _notificationSyncError = null;
     _connectionPhase = ConnectionPhase.disconnected;
     _phase = AppPhase.ready;
   }
@@ -293,6 +309,9 @@ class AppController extends ChangeNotifier {
     _health = null;
     _auth = null;
     _cursor = 0;
+    _notificationServerState = null;
+    _sessionNotificationPrefs.clear();
+    _notificationSyncError = null;
     _connectionPhase = ConnectionPhase.disconnected;
     _phase = AppPhase.needsPairing;
     _notify();
@@ -507,6 +526,111 @@ class AppController extends ChangeNotifier {
         'quiet_hours_end': preferences.quietHoursEndMinutes,
       }),
     );
+    final api = _activeApi;
+    if (api != null) {
+      try {
+        _notificationServerState = await api.updateNotificationSettings(
+          privacySafeContent: preferences.privacySafeContent,
+          includeProjectName: preferences.includeProjectName,
+          quietHoursEnabled: preferences.quietHoursEnabled,
+          quietHoursStartMinutes: preferences.quietHoursStartMinutes,
+          quietHoursEndMinutes: preferences.quietHoursEndMinutes,
+        );
+        _sessionNotificationPrefs
+          ..clear()
+          ..addAll(_notificationServerState!.sessions);
+        _notificationSyncError = null;
+      } on ApiException catch (error) {
+        if (error.isUnauthorized) {
+          _handleUnauthorized();
+        } else {
+          _notificationSyncError = error.message;
+        }
+      }
+      _notify();
+    }
+  }
+
+  Future<void> refreshNotificationSettings() async {
+    await _refreshNotificationState();
+  }
+
+  Future<void> _refreshNotificationState() async {
+    final api = _activeApi;
+    if (api == null) return;
+    try {
+      final state = await api.getNotificationSettings();
+      _notificationServerState = state;
+      _sessionNotificationPrefs
+        ..clear()
+        ..addAll(state.sessions);
+      _notificationSyncError = null;
+      _notify();
+    } on ApiException catch (error) {
+      if (error.isUnauthorized) {
+        _handleUnauthorized();
+      } else {
+        _notificationSyncError = error.message;
+        _notify();
+      }
+    } catch (_) {
+      _notificationSyncError = 'Could not load notification settings from the workstation.';
+      _notify();
+    }
+  }
+
+  Future<SessionNotificationPrefs> updateSessionNotificationPrefs(
+    String sessionId, {
+    required bool muted,
+    required bool remindersEnabled,
+  }) async {
+    final api = _activeApi;
+    if (api == null) {
+      throw const ApiException(null, 'unauthorized', 'Not connected to a workstation');
+    }
+    try {
+      final prefs = await api.updateSessionNotificationPrefs(
+        sessionId: sessionId,
+        muted: muted,
+        remindersEnabled: remindersEnabled,
+      );
+      _sessionNotificationPrefs[sessionId] = prefs;
+      final current = _notificationServerState;
+      if (current != null) {
+        _notificationServerState = NotificationServerState(
+          provider: current.provider,
+          providerConfigured: current.providerConfigured,
+          enabled: current.enabled,
+          settings: current.settings,
+          sessions: Map.unmodifiable(_sessionNotificationPrefs),
+        );
+      }
+      _notify();
+      return prefs;
+    } on ApiException catch (error) {
+      if (error.isUnauthorized) _handleUnauthorized();
+      rethrow;
+    }
+  }
+
+  Future<void> sendTestNotification() async {
+    final api = _activeApi;
+    if (api == null) {
+      throw const ApiException(null, 'unauthorized', 'Not connected to a workstation');
+    }
+    if (_sendingTestNotification) return;
+    _sendingTestNotification = true;
+    _notify();
+    try {
+      await api.sendTestNotification();
+      _notificationSyncError = null;
+    } on ApiException catch (error) {
+      if (error.isUnauthorized) _handleUnauthorized();
+      rethrow;
+    } finally {
+      _sendingTestNotification = false;
+      _notify();
+    }
   }
 
   Future<void> loadDraft(String sessionId) async {
@@ -554,6 +678,7 @@ class AppController extends ChangeNotifier {
       return;
     }
     await refreshPromptsForSessions();
+    await _refreshNotificationState();
   }
 
   Future<void> refreshSessions() async {

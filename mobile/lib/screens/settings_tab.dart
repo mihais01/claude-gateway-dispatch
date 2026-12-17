@@ -187,6 +187,19 @@ class _SettingsTabState extends State<SettingsTab> {
     );
   }
 
+  Future<void> _sendTestNotification() async {
+    final controller = _controller;
+    if (controller == null) return;
+    try {
+      await controller.sendTestNotification();
+      _showMessage('Test notification sent');
+    } on ApiException catch (error) {
+      if (mounted && !error.isUnauthorized) _showMessage(error.message);
+    } catch (_) {
+      if (mounted) _showMessage('Could not send test notification.');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final controller = AppScope.of(context);
@@ -430,6 +443,64 @@ class _SettingsTabState extends State<SettingsTab> {
           Card(
             child: Column(
               children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
+                  child: Row(
+                    children: [
+                      Icon(
+                        controller.notificationServerState?.providerConfigured == true
+                            ? Icons.notifications_active_outlined
+                            : Icons.notifications_off_outlined,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              controller.notificationServerState?.providerConfigured == true
+                                  ? 'Delivery provider: ${controller.notificationServerState!.provider}'
+                                  : 'Delivery provider not configured on workstation',
+                              key: const Key('notify-provider-status'),
+                              style: theme.textTheme.bodyMedium
+                                  ?.copyWith(fontWeight: FontWeight.w600),
+                            ),
+                            Text(
+                              controller.notificationServerState?.providerConfigured == true
+                                  ? (controller.notificationServerState!.enabled
+                                      ? 'Notifications enabled'
+                                      : 'Notifications disabled on workstation')
+                                  : 'Set ntfy_url and ntfy_topic on the workstation to enable push delivery.',
+                              style: theme.textTheme.bodySmall
+                                  ?.copyWith(color: scheme.onSurfaceVariant),
+                            ),
+                          ],
+                        ),
+                      ),
+                      TextButton(
+                        key: const Key('notify-send-test'),
+                        onPressed: controller.sendingTestNotification ||
+                                controller.notificationServerState?.providerConfigured != true
+                            ? null
+                            : _sendTestNotification,
+                        child: controller.sendingTestNotification
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Text('Send test'),
+                      ),
+                    ],
+                  ),
+                ),
+                if (controller.notificationSyncError != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                    child: ErrorBanner(controller.notificationSyncError!),
+                  ),
+                const Divider(),
                 SwitchListTile(
                   key: const Key('notify-privacy-safe'),
                   title: const Text('Privacy-safe summaries'),
@@ -474,7 +545,7 @@ class _SettingsTabState extends State<SettingsTab> {
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
                   child: Text(
-                    'Notification delivery is not enabled in this build; these preferences are stored locally for the notification step.',
+                    'Preferences sync to the workstation. Push delivery requires a configured ntfy provider and a receiving ntfy-compatible client on the phone; background delivery is not yet validated on a device.',
                     style: theme.textTheme.bodySmall
                         ?.copyWith(color: scheme.onSurfaceVariant),
                   ),
