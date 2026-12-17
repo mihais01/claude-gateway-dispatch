@@ -62,9 +62,14 @@ Remaining backend limitations (tracked in `docs/IMPLEMENTATION_STATUS.md`): loop
 
 Limitations: full transcript history endpoint pending; question submission depends on pending backend `AskUserQuestion` support; interrupt/close controls hidden (unsupported server operations); notifications preferences stored locally only; on-device install not performed in this environment (no authorized device attached during build).
 
-## Step 6 — Notifications
+## Step 6 — Notifications (done)
 
-- Provider abstraction with self-hosted ntfy, priorities, dedup, quiet hours, reminders, privacy-safe default content, deep links, screen-off delivery validation over Tailscale, Android background delivery integration.
+- Backend notification engine (`crates/backend/src/notifications.rs`, migration `0002_notifications.sql`): provider trait with self-hosted ntfy (Bearer token or Basic auth, private topic, transport errors strip URL/topic), no-op provider; persisted deduped outbox with `PENDING`/`SENT`/`FAILED`/`SUPPRESSED`, retries/backoff, restart resumption, and failure audit; triggers for permission requests/reminders, interaction expiry, completed turns/tasks, session failure/disconnect; priorities 1–5, privacy-safe default content (no prompt/response/tool input/command/path), optional project name, quiet hours with urgent bypass, per-session mute/reminder prefs, reminder timers cancelled on resolution/expiry/mute.
+- APIs + OpenAPI: `GET /api/v1/notifications`, `GET/PUT /api/v1/notifications/settings`, `POST /api/v1/notifications/test`, `PUT /api/v1/sessions/{id}/notifications`; config/env for ntfy URL/topic/credentials and notification defaults; templates updated.
+- Deep links: `claude-remote-control://session/<id>?interaction=<id>` built by backend and parsed by the Flutter app (`app_links`, Android intent filter); navigation only, requires paired auth and current server state.
+- Mobile: notification settings synced to backend with provider status and Send test; per-session notification sheet (mute, reminders); deep-link navigation to session/permission; 38 Flutter tests.
+- Verification: 54 Rust tests (6 Step 6 integration + notification unit tests), 38 Flutter tests, `flutter analyze` clean; live local authenticated ntfy v2.38.4 delivery probe confirmed privacy-safe payloads, priority/tags/click/actions, SENT outbox, and 403 unauthenticated rejection. Android on-device background/screen-off delivery and deep-link click-through remain NOT_TESTED (no physical device attached); receiving alerts with the app backgrounded requires an ntfy-compatible Android client (or UnifiedPush distributor) subscribed to the private authenticated topic. Offline workstations cannot send alerts.
+- Docs: `docs/NOTIFICATIONS.md`, ADR 0005, API/configuration/architecture/threat model/Android/feasibility/security/README/changelog updated.
 
 ## Step 7 — Windows integration hardening and security hardening
 
@@ -75,30 +80,3 @@ Limitations: full transcript history endpoint pending; question submission depen
 
 - Windows installer/updater/uninstaller, startup registration, hook installation/merge/rollback, doctor/diagnostic export.
 - GitHub Actions expansion (release/docs/Android), dependency notices, release artifacts + checksums, complete user/contributor documentation, clean-machine and real-environment E2E validation, public publication when repository ownership access is available.
-
-## Step 4 — Production backend
-
-- SQLite persistence (SQLx migrations, events, interactions, devices, prompt history), explicit state machine, idempotent event processing, recovery after restart, audit log, configurable config/data/log locations, OpenAPI specification, WebSocket stream with cursors.
-
-## Step 5 — Android application (Flutter) (done)
-
-- Flutter app in `mobile/`: pairing/onboarding, dashboard with filters/stats/pending callout, approvals tab, permission detail with high-risk confirmation and expiry countdown, question form (single/multi/custom), session view (latest exchange with Markdown/syntax highlighting, prompt delivery history, retry/resend confirmation, activity events), composer with per-session drafts, settings (diagnostics, paired-device revocation, multi-workstation profiles, theme, local notification preferences), offline/reconnect behavior.
-- Services: `ApiClient` REST/error mapping; `WebSocketRealtimeClient` with snapshot/event/ping/pong/revoked, cursor resume, backoff reconnect; `SecureCredentialStore` (flutter_secure_storage) + `PreferencesStore` (shared_preferences); `AppController` state management with multi-workstation support.
-- Tests: 32 Flutter tests (models/URL/high-risk, API client, controller state/reconnect/revocation/multi-workstation, widget flows, syntax highlighting) and `flutter analyze` clean.
-- Release build: `scripts/setup-android-signing.ps1` (keystore outside repo), `scripts/build-android.ps1`; signed release APK built (`mobile/build/app/outputs/flutter-apk/app-release.apk`, v0.1.0, minSdk 24). CI adds Flutter analyze/test + Android debug build job.
-
-Limitations: full transcript history endpoint pending; question submission depends on pending backend `AskUserQuestion` support; interrupt/close controls hidden (unsupported server operations); notifications preferences stored locally only; on-device install not performed in this environment (no authorized device attached during build).
-
-## Step 6 — Notifications
-
-- Provider abstraction with self-hosted ntfy, priorities, dedup, quiet hours, reminders, privacy-safe default content, deep links, screen-off delivery validation over Tailscale, Android background delivery integration.
-
-## Step 7 — Windows integration hardening and security hardening
-
-- UI Automation adapter with version-aware selectors, serialized operations, target revalidation, draft protection, fallback input injection policy.
-- Threat model, dependency audit/license checks, adversarial tests, permission-flow review.
-
-## Step 8 — Installation, CI/CD and open-source release
-
-- Windows installer/updater/uninstaller, startup registration, doctor/diagnostic export.
-- GitHub Actions (CI, security, release, docs), dependency notices, release artifacts + checksums, complete user/contributor documentation, clean-machine and real-environment E2E validation, public publication when repository ownership access is available.

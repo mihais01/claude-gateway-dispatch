@@ -1,6 +1,6 @@
-# Architecture (Step 4)
+# Architecture (Step 6)
 
-Claude Remote Control is a self-hosted bridge between Claude Code running inside the official Claude Desktop app and a paired remote client (interim web dashboard, later Flutter Android app) over a private network.
+Claude Remote Control is a self-hosted bridge between Claude Code running inside the official Claude Desktop app and a paired remote client (web dashboard and Flutter Android app) over a private network.
 
 ```text
 Windows workstation (interactive user session)
@@ -16,14 +16,16 @@ Windows workstation (interactive user session)
 │   ├─ auth         pairing, hashed device tokens, rate limit          │
 │   ├─ prompts      delivery state machine, hook confirmation          │
 │   ├─ automation   CommandPromptSubmitter ──► crc-uia (UIA)           │
+│   ├─ notifications outbox, dedupe, quiet hours, reminders, ntfy HTTP │
 │   ├─ api          REST, SSE, WebSocket, health, audit                │
 │   ├─ store        SQLite (SQLx) migrations, persistence              │
 │   └─ config       TOML + env + OS directories                        │
 │                                                                      │
 │ remote listener (Tailscale) — authenticated device APIs/dashboard    │
 └──────────────────────────────────────────────────────────────────────┘
-                              │ private network
-                      paired phone / browser
+       │ private network                         │ authenticated HTTP POST
+ paired phone / browser                  self-hosted ntfy server ──► ntfy Android client
+                                         (deep links open the paired app)
 ```
 
 ## Module boundaries
@@ -38,6 +40,7 @@ Windows workstation (interactive user session)
 | `auth.rs` | Pairing challenges, pairing completion, Bearer/cookie auth middleware, rate limiting, device administration, revocation + audit. |
 | `prompts.rs` | Prompt API, idempotency, delivery state machine, submitter trait, hook confirmation, timeout-to-uncertain. |
 | `automation.rs` | External command submitter protocol (`crc-uia`), bounded execution/parsing. |
+| `notifications.rs` | Notification provider trait + `NtfyProvider`/no-op, privacy-safe message formatting, dedupe/outbox, quiet hours, permission reminders, retries, deep-link builder, settings/session-preference/test handlers. |
 | `api.rs` | REST read APIs, health/database check, SSE/WebSocket streams with resumable cursors, audit listing. |
 | `config.rs` | Defaults, TOML parsing (`deny_unknown_fields`), env overrides, OS directory resolution. |
 | `main.rs` | Startup order, tracing (stdout + daily files), listeners, tickers, graceful shutdown, pool close. |
@@ -58,9 +61,18 @@ See ADR 0001 (hook interaction protocol), ADR 0002 (UIA/transcripts), ADR 0003 (
 - **Permission:** hook → `POST /hooks/ingest?wait=1` → backend creates `Interaction`, persists it, emits `PermissionRequested`, waits on a `watch` channel until response/expiry → exact allow/deny JSON or 204 fallback. Remote decision is bound to interaction ID + session ID + pending status + unexpired deadline.
 - **Prompt:** `POST /sessions/{id}/prompts` → persisted `QUEUED` → async task `SENDING` → `CommandPromptSubmitter` invokes `crc-uia` with prompt on stdin → `SUBMITTED` → `UserPromptSubmit` hook matches text and sets `CONFIRMED`; timeout or adapter uncertainty sets `DELIVERY_UNCERTAIN`. Idempotency via `(session_id, client_request_id)` unique index.
 
+## Notification flow
+
+See ADR 0005 and [NOTIFICATIONS.md](NOTIFICATIONS.md).
+
+- Hook, interaction, and recovery code paths call `notifications` helpers (permission requested/expired, turn/task completed, session failed/disconnected). A candidate is filtered by settings, per-session prefs, quiet hours, and dedupe key, then written to `notification_outbox` as `PENDING` (or `SUPPRESSED` with a reason) before any network call.
+- Delivery runs asynchronously through the `NotificationProvider` trait. `NtfyProvider` posts JSON (`title`, `message`, `priority`, `tags`, optional `click`/`actions`) to `{ntfy_url}/{ntfy_topic}` with Bearer or Basic auth; failures retry with exponential backoff up to `notification_max_attempts`, then mark `FAILED` and audit `notification.failed`. Transport errors omit the URL/topic.
+- Permission requests schedule a reminder timer keyed by interaction ID; resolution, expiry, and session mute cancel it. Pending outbox rows resume after restart.
+- Deep links (`claude-remote-control://session/<id>?interaction=<id>`) are navigation-only; the phone still authenticates and reads server state.
+
 ## Persistence and recovery
 
-- SQLite WAL with embedded migration SQL (`crates/backend/migrations/0001_initial.sql`) applied through a `schema_migrations` runner.
+- SQLite WAL with embedded migration SQL (`crates/backend/migrations/0001_initial.sql`, `0002_notifications.sql`) applied through a `schema_migrations` runner.
 - Runtime maps remain the fast path; mutations are written through to SQLite. Failures are logged; security-critical remote mutations (pairing, interaction resolution, prompt create/revoke) return 500 and revert in-memory state where possible.
 - On startup, state is rehydrated; pending interactions expire, in-flight prompts become uncertain, active sessions become disconnected, and recovery events/audit entries are written. Sequence numbers continue from `MAX(events.seq)`.
 
@@ -69,4 +81,5 @@ See ADR 0001 (hook interaction protocol), ADR 0002 (UIA/transcripts), ADR 0003 (
 - Local listener is loopback trust, intended for hooks and local administration. Hook ingest additionally verifies a loopback peer address.
 - Remote listener requires a paired device credential; hook ingest and pairing-challenge creation are not exposed there. Keep it bound to a private interface (Tailscale); no port forwarding or Funnel.
 - `crc-uia` runs in the interactive user session; backend and helper communicate via args/stdin/stdout with bounded timeout. UIA fails closed on mismatch, drafts, or missing controls.
-- Installer/startup registration, Android app, notifications, and production hardening are later steps.
+- Notification provider is the only outbound network call besides local listeners: it targets the configured ntfy base URL with workstation-held credentials and sends privacy-safe text by default. Notifications are not an authorization channel.
+- Installer/startup registration, Desktop-session hardening, and production hardening are later steps.

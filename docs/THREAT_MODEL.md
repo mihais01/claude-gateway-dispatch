@@ -1,6 +1,6 @@
 # Threat Model
 
-- **Status:** Updated after Step 5 (Android app); expanded during Phase 7 security hardening.
+- **Status:** Updated after Step 6 (notifications); expanded during Phase 7 security hardening.
 - **Scope:** Windows backend, Claude Code hook relay, Claude Desktop integration (`crc-uia`), mobile app, notifications, private networking, installer/updater.
 
 Claude Remote Control is a privileged remote-control system that can indirectly cause code execution on a workstation through existing Claude Code sessions. It must mirror Claude Code's permissions rather than bypass them.
@@ -28,7 +28,7 @@ Claude Remote Control is a privileged remote-control system that can indirectly 
 
 ## Threats and controls
 
-| Threat | Impact | Controls now (Step 3) | Planned controls |
+| Threat | Impact | Controls now | Planned controls |
 |---|---|---|---|
 | Unauthorized remote dashboard/API access | Session data disclosure; command execution via approvals/prompts | Remote session/interaction/prompt/device/audit/SSE/WS APIs require paired device token (Bearer or HttpOnly cookie); unauthenticated = 401; hook ingest absent from remote listener; pairing challenge loopback-only, single-use, expiring; devices/pairing persisted in SQLite (token hashes only) | TLS guidance/options; authentication tests in Android app; encrypted storage option |
 | Stolen/leaked device token | Impersonation | 256-bit-class random token; only SHA-256 hash stored; HttpOnly SameSite=Strict cookie; device revocation invalidates token and terminates active SSE; cross-device revocation forbidden | OS-backed credential storage (Android), key rotation, audit log, optional short-lived tokens |
@@ -45,7 +45,7 @@ Claude Remote Control is a privileged remote-control system that can indirectly 
 | Backend crash or hook delay affects Claude Desktop | Deniability/usability | Non-blocking hooks 400 ms; interactive hooks bounded timeout + expiry fallback; backend timeout ticker; startup recovery expires pending interactions, marks in-flight prompts `DELIVERY_UNCERTAIN` (no auto-resend), reconnects sessions as `DISCONNECTED`; WAL persistence; audit of recovery actions | Stress tests, process isolation tests, authenticated local IPC |
 | Secrets/machine-specific data in repository | Credential exposure, privacy loss | `.gitignore`, `.gitleaks.toml` default + custom rules, local-environment privacy scan, hooks, CI, pinned tools, identity policy | Pre-release history scan, release artifact inspection, dependency/license checks, SBOM |
 | Malicious/compromised dependency or tool | Supply-chain compromise | Minimal dependencies, lockfile committed, pinned GitHub Actions, checksum-verified Gitleaks install, `cargo audit` in CI | `cargo deny` license/advisory policy, Dependabot, release provenance/SBOM |
-| Notification content leakage or spoofed action | Privacy/authorization | Not implemented yet | Provider abstraction, privacy-safe default content, no authority in URLs/actions, authenticated ntfy topics/credentials |
+| Notification content leakage or spoofed action | Privacy/authorization | Self-hosted ntfy provider behind trait; privacy-safe default text (no prompts/responses/tool input/commands/paths), project name off by default; optional content is opt-in via settings; ntfy token/password held only in workstation config/env, never API/persisted; transport errors strip URL/topic; outbox bounded and failed delivery audited; deep links/actions carry no authority and still require paired auth/current state; tests cover default privacy and deep-link encoding | Validated background delivery on physical device; consider notification-action signing/verification (not needed since no authority) |
 | Malicious/updated Claude Desktop version breaking selectors | Wrong control action | `crc-uia` fails closed when expected title/folder/composer/Send controls missing or ambiguous | Version-aware self-check, disable affected controls, diagnostics |
 | DoS via large transcripts/payloads/logs | Resource exhaustion | Bounded events ring, bounded interactions (1000), bounded devices (50), bounded challenges (20), prompt length limit 100k, bounded HTTP response in hook, configurable event retention pruning, hook dedupe cache cap, rate-limited pairing, bounded resume backlog | Request body size limits, backpressure, log rotation size caps |
 | Audit evasion / missing history | Harder incident response | Persisted `audit_log` for pairing/device/interaction/prompt/recovery actions exposed via authenticated `/api/v1/audit`; no secrets or prompt text in audit details | Tamper-evident logging, log backup/retention policy, audit review tests |
@@ -69,4 +69,5 @@ Claude Remote Control is a privileged remote-control system that can indirectly 
 - Encrypt or ACL-verify the local SQLite database and logs; add size-based log rotation caps.
 - Persist pairing rate-limit counters across restart; add request body size limits.
 - Complete interactive Desktop validation of permission/question/plan hooks and UI Automation lifecycle states.
+- Validate Android notification background/screen-off delivery over Tailscale with a physical device and ntfy client; verify live deep-link launch from the ntfy notification.
 - Add Android secure credential storage tests; conduct dependency audit/license policy (`cargo deny`) and adversarial review before release.

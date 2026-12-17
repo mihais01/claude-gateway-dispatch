@@ -39,6 +39,20 @@ The backend creates data/log directories as needed. Config file lookup order: `-
 | `pairing_rate_limit_attempts` | `10` | Failed pairing completions allowed per IP per window; `0` disables per-IP limit. |
 | `pairing_rate_limit_window_ms` | `300000` | Rolling failure window for rate limiting. |
 | `pairing_global_rate_limit_attempts` | `100` | Global failed pairing attempts per window across IPs. |
+| `notifications_enabled` | `true` | Default enabled state for notification delivery (also persisted/updated via API). Provider must be configured separately. |
+| `ntfy_url` | unset | Base URL of a self-hosted ntfy server (`http://` or `https://`); must include host and no embedded credentials. Required together with `ntfy_topic`. |
+| `ntfy_topic` | unset | ntfy topic name, 1–64 characters of letters, digits, `_`, or `-`. Use a private/authenticated topic. |
+| `ntfy_token` | unset | Optional ntfy access token (Bearer auth, preferred). Keep in env or an untracked local config. |
+| `ntfy_username` / `ntfy_password` | unset | Optional HTTP Basic credentials when no token is set. Never commit real values. |
+| `notification_reminder_ms` | `60000` | Delay before an urgent reminder for an unresolved permission request; `0` disables reminders (max `3600000`). |
+| `notification_quiet_hours_enabled` | `false` | Default quiet-hours state (also persisted/updated via API). |
+| `notification_quiet_hours_start_minutes` | `1320` | Quiet hours start, minutes since local midnight (`0..1439`). |
+| `notification_quiet_hours_end_minutes` | `420` | Quiet hours end, minutes since local midnight (`0..1439`). Window may wrap midnight. |
+| `notification_privacy_safe_content` | `true` | Default privacy-safe content (no prompts, responses, tool input, commands). |
+| `notification_include_project_name` | `false` | Default for including project names in notification text. |
+| `notification_quiet_hours_bypass_urgent` | `true` | Default for allowing urgent permission reminders during quiet hours. |
+| `notification_max_attempts` | `3` | Delivery attempts before an outbox row becomes `FAILED` (`1..10`). |
+| `notification_retry_base_ms` | `1000` | Base delay for delivery retry backoff. |
 
 ## Environment overrides
 
@@ -60,20 +74,36 @@ The backend creates data/log directories as needed. Config file lookup order: `-
 | `CRC_PAIRING_RATE_LIMIT_ATTEMPTS` | `pairing_rate_limit_attempts` |
 | `CRC_PAIRING_RATE_LIMIT_WINDOW_MS` | `pairing_rate_limit_window_ms` |
 | `CRC_PAIRING_GLOBAL_RATE_LIMIT_ATTEMPTS` | `pairing_global_rate_limit_attempts` |
+| `CRC_NOTIFICATIONS_ENABLED` | `notifications_enabled` |
+| `CRC_NTFY_URL` | `ntfy_url` |
+| `CRC_NTFY_TOPIC` | `ntfy_topic` |
+| `CRC_NTFY_TOKEN` | `ntfy_token` |
+| `CRC_NTFY_USERNAME` | `ntfy_username` |
+| `CRC_NTFY_PASSWORD` | `ntfy_password` |
+| `CRC_NOTIFICATION_REMINDER_MS` | `notification_reminder_ms` |
+| `CRC_NOTIFICATION_QUIET_HOURS_ENABLED` | `notification_quiet_hours_enabled` |
+| `CRC_NOTIFICATION_QUIET_START_MINUTES` | `notification_quiet_hours_start_minutes` |
+| `CRC_NOTIFICATION_QUIET_END_MINUTES` | `notification_quiet_hours_end_minutes` |
+| `CRC_NOTIFICATION_PRIVACY_SAFE_CONTENT` | `notification_privacy_safe_content` |
+| `CRC_NOTIFICATION_INCLUDE_PROJECT_NAME` | `notification_include_project_name` |
+| `CRC_NOTIFICATION_BYPASS_URGENT` | `notification_quiet_hours_bypass_urgent` |
+| `CRC_NOTIFICATION_MAX_ATTEMPTS` | `notification_max_attempts` |
+| `CRC_NOTIFICATION_RETRY_BASE_MS` | `notification_retry_base_ms` |
 
 Hook relay (`crc-hook`) environment: `CRC_BACKEND_URL` (default `http://127.0.0.1:8787`), `CRC_HOOK_INTERACTIVE=0` to disable blocking permission waits, `CRC_INTERACTION_TIMEOUT_MS` (must exceed backend `interaction_ttl_ms` for clean expiry responses), `CRC_HOOK_DEBUG=1`.
 
 ## Database and retention
 
 - SQLite schema is created by embedded migration SQL in `crates/backend/migrations/` applied through a `schema_migrations` table (no compile-time macros).
-- Tables: `schema_migrations`, `devices`, `pairing_challenges`, `sessions`, `events`, `interactions`, `prompts`, `audit_log`, `hook_dedupe`.
+- Tables: `schema_migrations`, `devices`, `pairing_challenges`, `sessions`, `events`, `interactions`, `prompts`, `audit_log`, `hook_dedupe`, `app_settings`, `session_notification_prefs`, `notification_outbox` (migration `0002_notifications.sql`).
 - Journal mode WAL, `synchronous=NORMAL`, `busy_timeout=5s`, up to 5 connections.
 - Recovery on startup:
   - pending interactions -> `EXPIRED` (audit `interaction.expired_on_recovery`);
   - non-terminal prompts (`QUEUED`/`SENDING`/`SUBMITTED`) -> `DELIVERY_UNCERTAIN` (audit `prompt.delivery_uncertain_on_recovery`); never auto-resent;
-  - active sessions (`STARTING`/`RUNNING`/`WAITING_*`) -> `DISCONNECTED` (audit `session.disconnected_on_recovery`) until new hook activity.
-- Expired pairing challenges are removed on startup and when new challenges are created. Hook dedupe keys older than 10 minutes are pruned.
+  - active sessions (`STARTING`/`RUNNING`/`WAITING_*`) -> `DISCONNECTED` (audit `session.disconnected_on_recovery`) until new hook activity;
+  - persisted notification settings and per-session preferences are reloaded; unsent `PENDING` outbox rows are resumed (bounded attempts per row); recovery events may enqueue `interaction_expired`/`session_disconnected` notifications.
+- Expired pairing challenges are removed on startup and when new challenges are created. Hook dedupe keys older than 10 minutes and old notification outbox rows (bounded retention) are pruned.
 
 ## Secrets
 
-No secrets belong in config templates or environment files in the repository. Device tokens are randomly generated during pairing and only their SHA-256 hashes are stored in SQLite. `.env` is gitignored; use `.env.example` only as a template for local development overrides.
+No secrets belong in config templates or environment files in the repository. Device tokens are randomly generated during pairing and only their SHA-256 hashes are stored in SQLite. `.env` is gitignored; use `.env.example` only as a template for local development overrides. ntfy tokens/passwords are read from the config file or environment only, are never returned by the API, and are not persisted in SQLite; use a private/authenticated ntfy topic and prefer `ntfy_token` over basic auth. Notification transport errors strip the ntfy URL/topic before being stored in outbox errors or logs.

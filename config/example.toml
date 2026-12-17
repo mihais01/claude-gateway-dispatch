@@ -22,3 +22,21 @@ event_retention_days = 30
 pairing_rate_limit_attempts = 10
 pairing_rate_limit_window_ms = 300000
 pairing_global_rate_limit_attempts = 100
+
+# Notification delivery through a self-hosted ntfy server (private/authenticated topic).
+# Leave ntfy_url/ntfy_topic unset to keep provider "none" (notifications suppressed).
+notifications_enabled = true
+# ntfy_url = "https://ntfy.example.invalid"
+# ntfy_topic = "crc-example-topic"
+# ntfy_token = "<ntfy access token>"           # preferred; store in env or local config, never commit
+# ntfy_username = "<ntfy username>"
+# ntfy_password = "<ntfy password>"
+notification_reminder_ms = 60000
+notification_quiet_hours_enabled = false
+notification_quiet_hours_start_minutes = 1320
+notification_quiet_hours_end_minutes = 420
+notification_privacy_safe_content = true
+notification_include_project_name = false
+notification_quiet_hours_bypass_urgent = true
+notification_max_attempts = 3
+notification_retry_base_ms = 1000

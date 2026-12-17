@@ -2,11 +2,11 @@
 
 Monitor and control Claude Code sessions running in the official Claude Desktop app on Windows from an Android phone, over a private network.
 
-> **Status: Step 5 complete (Flutter Android application).** The repository contains the SQLite-persisted Rust backend (pairing/auth, remote permission approval, prompt submission via `crc-uia`, audit, rate limiting, OpenAPI, resumable SSE/WebSocket) and a Flutter Android app with pairing, dashboard, approvals, question UI, session view, prompt delivery/drafts, settings, secure credential storage, and a signed release APK build. Notifications, installer/startup, transcript reader/Desktop hardening, and release automation are planned in later steps. See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md), [docs/ANDROID.md](docs/ANDROID.md), and [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
+> **Status: Step 6 complete (notifications).** The repository contains the SQLite-persisted Rust backend (pairing/auth, remote permission approval, prompt submission via `crc-uia`, audit, rate limiting, OpenAPI, resumable SSE/WebSocket, self-hosted ntfy notification provider with outbox/retries/quiet hours/reminders/privacy-safe content/deep links) and a Flutter Android app with pairing, dashboard, approvals, question UI, session view, prompt delivery/drafts, notification settings sync/test delivery, deep links, secure credential storage, and a signed release APK build. Installer/startup, transcript reader/Desktop hardening, Android background-delivery device validation, and release automation are planned in later steps. See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md), [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md), [docs/ANDROID.md](docs/ANDROID.md), and [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
 
 This is an independent open-source project. It is not affiliated with, endorsed by, or supported by Anthropic.
 
-## What works now (Step 4)
+## What works now (Step 6)
 
 ```text
 Claude Code hooks ──► crc-hook ──► local-only ingest ──► crc-backend ──► SSE / REST
@@ -24,6 +24,7 @@ Claude Code hooks ──► crc-hook ──► local-only ingest ──► crc-b
 - **Configuration and operations:** defaults < TOML config file (`--config` / `CRC_CONFIG_PATH` / OS config dir) < environment overrides; OS-convention data/log directories (`%LOCALAPPDATA%\claude-remote-control\{data,logs}` on Windows); daily rolling tracing logs; graceful shutdown; configurable event retention pruning; `/api/v1/health` reports database status and uptime.
 - **Event cursors:** SSE (`/api/v1/events`) and WebSocket (`/api/v1/ws`) resume with `?since=<seq>` / `Last-Event-ID` from durable SQLite history beyond the in-memory ring; WebSocket supports ping/pong and closes on device revocation.
 - **Security/ops controls:** pairing attempts are rate limited per IP and globally (429 + `Retry-After`); audit log records pairing, device, interaction, and prompt actions (`GET /api/v1/audit`); hook payload dedupe using strong identifiers (`prompt_id`/`tool_use_id`) is persisted; session state transitions are checked against an explicit graph.
+- **Notifications (Step 6):** self-hosted ntfy provider abstraction (Bearer token or Basic auth; private/authenticated topics) with persisted outbox, retries, and restart resumption. Triggers include permission requests (with optional urgent reminders), interaction expiry, completed turns/tasks, and failed/disconnected sessions. Privacy-safe text is the default (no prompts, responses, tool input, commands, or project paths); quiet hours suppress non-urgent alerts while urgent permission reminders can bypass; per-session mute/reminders preferences sync from the app. Notifications link to `claude-remote-control://session/<id>?interaction=<id>`, which carries no authority. Configure via `ntfy_url` + `ntfy_topic` and verify with Settings → Send test. See [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md).
 
 ## Android app (Step 5)
 
@@ -35,7 +36,7 @@ pwsh -File scripts/build-android.ps1            # analyze, test, build release A
 pwsh -File scripts/build-android.ps1 -Install   # + adb install -r when a device is connected
 ```
 
-The app pairs with the workstation URL and single-use pairing code, stores device tokens in Android Keystore-backed secure storage, resumes WebSocket cursors after reconnect, keeps approvals/drafts during outages, and shows prompt delivery states (`QUEUED`…`CONFIRMED`/`FAILED`/`DELIVERY_UNCERTAIN`).
+The app pairs with the workstation URL and single-use pairing code, stores device tokens in Android Keystore-backed secure storage, resumes WebSocket cursors after reconnect, keeps approvals/drafts during outages, shows prompt delivery states (`QUEUED`…`CONFIRMED`/`FAILED`/`DELIVERY_UNCERTAIN`), syncs notification preferences, sends a test notification, and handles deep links into sessions and pending permissions. Push alerts are delivered through a self-hosted ntfy server to an ntfy-compatible receiving client; background/screen-off delivery on a physical device is not yet validated (see [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md)).
 
 ## Demo (Windows, PowerShell 7)
 
@@ -70,7 +71,8 @@ See [docs/API.md](docs/API.md) and [docs/openapi.yaml](docs/openapi.yaml) for th
 ## Security boundary
 
 - **Local listener** (`127.0.0.1`): hook ingestion (loopback peer checked), local dashboard/API, pairing challenge creation, device administration. No remote network exposure.
-- **Remote listener** (Tailscale address, authenticated): public dashboard shell, `/api/v1/health`, `/api/v1/pair/complete`; every session, interaction, prompt, device, and SSE endpoint requires a valid device bearer token or cookie. Hook ingestion is not exposed.
+- **Remote listener** (Tailscale address, authenticated): public dashboard shell, `/api/v1/health`, `/api/v1/pair/complete`; every session, interaction, prompt, notification, device, and SSE/WS endpoint requires a valid device bearer token or cookie. Hook ingestion is not exposed.
+- **Notification provider (ntfy):** only privacy-safe metadata is sent by default; provider credentials never leave the workstation config/env; notification links/actions carry no authority and cannot approve, reject, or submit prompts. Use an authenticated private ntfy topic over HTTPS or your private network; never expose the ntfy topic publicly without auth.
 - State is persisted in a local SQLite database under the OS data directory (unencrypted at rest; protect via OS account/permissions) and logs under the OS log directory. Do not port-forward or expose the remote listener beyond loopback/Tailscale. See [SECURITY.md](SECURITY.md) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 
 ## Verified protocol findings

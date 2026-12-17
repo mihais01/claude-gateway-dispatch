@@ -52,9 +52,11 @@ Other deployments will have different versions. Version-aware behavior and compa
 | Pairing rate limiting | VERIFIED | Per-IP and global failed-attempt limits return 429 with `Retry-After`; different IPs remain allowed; audit records `pairing.rate_limited`. |
 | Hook idempotency dedupe | VERIFIED | Duplicate payloads with `prompt_id`/`tool_use_id` are ignored (including after restart); events without strong identifiers are never deduped. |
 | OpenAPI contract | VERIFIED | `docs/openapi.yaml` parsed and checked against the implemented operation list, security schemes, path parameters, and schemas by `openapi_contract.rs`. |
-| Flutter Android app static analysis and tests | VERIFIED | Flutter 3.47.4: `flutter analyze` clean; 32 tests pass covering models/URL/high-risk detection, API client/error mapping, controller pairing/reconnect/revocation/dedupe/prompts/drafts/multi-workstation, widget flows (pairing, dashboard, permissions, questions, session retries, settings, offline banner), and syntax highlighting. Uses fake HTTP/realtime/storage only. |
-| Android release build and signing | VERIFIED_WITH_LIMITATIONS | Release APK built with local keystore outside repo (`mobile/build/app/outputs/flutter-apk/app-release.apk`, 53.9 MB, v0.1.0, minSdk 24); `apksigner` verified APK Signature Scheme v2. Live on-device install/launch/pairing not tested because no authorized Android device was attached during build. |
+| Flutter Android app static analysis and tests | VERIFIED | Flutter 3.47.4: `flutter analyze` clean; 38 tests pass covering models/URL/high-risk detection, deep-link parsing, API client/error mapping, controller pairing/reconnect/revocation/dedupe/prompts/drafts/multi-workstation/notification sync, widget flows (pairing, dashboard, permissions, questions, session retries, session notification sheet, settings/send test, deep-link navigation, offline banner), and syntax highlighting. Uses fake HTTP/realtime/storage only. |
+| Android release build and signing | VERIFIED_WITH_LIMITATIONS | Release APK rebuilt for Step 6 with local keystore outside repo (`mobile/build/app/outputs/flutter-apk/app-release.apk`, 54.2 MB, v0.1.0, minSdk 24); `apksigner` verified APK Signature Scheme v2. Live on-device install/launch/pairing not tested because no authorized Android device was attached during build. |
 | Android app against real backend/phone over Tailscale | NOT_TESTED | Requires physical installation/pairing; automated tests use fake backend. `scripts/build-android.ps1 -Install` supports ADB installation when a device is connected. |
+| Notification provider, outbox, reminders, quiet hours, privacy-safe content | VERIFIED_WITH_LIMITATIONS | Step 6 tests (6 integration + unit) + live local probe: backend sent privacy-safe permission/turn/test notifications over authenticated HTTP to self-hosted ntfy v2.38.4; received JSON carried title/message/priority/tags/click/actions; outbox marked `SENT`; unauthenticated topic access rejected (403). No prompt/command/response text in payloads. |
+| Android background/screen-off notification delivery over Tailscale | NOT_TESTED | Requires a physical Android device with an ntfy-compatible client, private network, and screen-off timing. App-side notification settings sync, test send, per-session prefs, and deep-link parsing/navigation are covered by fake-backend tests; manifest intent filter added. Offline workstation cannot send alerts. |
 
 ## Step 3 empirical evidence (sanitized)
 
@@ -96,11 +98,20 @@ Other deployments will have different versions. Version-aware behavior and compa
 - `flutter test`: 32 tests pass; tests cover offline/reconnect behavior, 401/revoked transitions, duplicate response guards, high-risk approval confirmation, draft persistence, uncertain prompt resend confirmation, and multi-workstation switch/remove revocation.
 - Signed release APK verified with `apksigner verify --print-certs`: APK Signature Scheme v2 true; keystore stored outside the repository.
 
-## Open questions for Step 6+
+## Step 6 notification verification (sanitized)
+
+- Self-hosted ntfy (v2.38.4, Windows binary) was started on loopback with file-backed auth (`deny-all` default), one test user, and one read-write synthetic topic; unauthenticated GET/POST returned 403, authenticated publish returned 200.
+- A backend test instance on loopback was configured with `ntfy_url`, `ntfy_topic`, and basic-auth credentials from environment variables only, and `GET /api/v1/notifications/settings` reported `"provider":"ntfy","provider_configured":true,"enabled":true`.
+- Synthetic hook payloads (`SessionStart`, `UserPromptSubmit`, `PermissionRequest` with a synthetic secret marker in prompt/command fields, `Stop` with synthetic response text) plus `POST /api/v1/notifications/test` were ingested locally.
+- An authenticated subscription to `<topic>/json` received: permission notification (`title: "Permission needed"`, `message: "Claude needs permission to use Bash."`, priority 4, tags `warning`/`lock`, click/action deep link `claude-remote-control://session/live-ntfy?interaction=...`), test notification (`priority 3`, tag `bell`), and turn-completed notification (`"Claude finished responding."`, deep link without interaction). None contained the synthetic prompt, command, or response text.
+- `GET /api/v1/notifications` showed `permission_required`, `turn_completed`, and `test` records with `status: SENT`, `attempts: 1`. Test processes/directories were removed afterwards; credentials were temporary synthetic values and are not stored in the repository.
+- Not tested live: Android physical-device background/screen-off delivery, ntfy Android client click-through launch, Tailscale routing for ntfy, and provider outage against a real server (covered by fake-provider integration tests for retries/audit).
+
+## Open questions for Step 7+
 
 1. Reliable mapping between hook `session_id` and Claude Desktop UI sessions (including non-active sessions) without relying on titles.
 2. Interactive Desktop validation of `PermissionRequest`, `AskUserQuestion`, and `ExitPlanMode` hooks with project hooks installed by the future installer.
 3. Behavior with minimized/background/locked workstation; never bypass lock screen.
-4. Persist devices, interactions, prompts, and events in SQLite (SQLx migrations) with crash recovery.
-5. Confirm delivered Desktop prompts through hooks in the same session; consider transcript fallback.
-6. Android app replaces web dashboard for pairing/approvals/prompts with secure credential storage.
+4. Confirm delivered Desktop prompts through hooks in the same session; consider transcript fallback.
+5. Validate Android background/screen-off notification delivery and deep-link click-through on a physical device over Tailscale; document battery and ntfy/UnifiedPush setup.
+6. Incremental transcript reader endpoint and UI history view.

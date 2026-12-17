@@ -93,6 +93,42 @@ Remote decision: `POST /api/v1/interactions/{id}/respond`
 - `GET /api/v1/sessions/{id}/prompts` and `GET /api/v1/prompts/{id}` return status.
 - Delivery to Claude Desktop uses `crc-uia` (active session title/project verification, draft preservation). See ADR 0003 for constraints.
 
+## Notifications
+
+Notification endpoints are available on both listeners behind the same auth rules as other session APIs:
+
+- `GET /api/v1/notifications?limit=1..200` -> `{ "notifications": [NotificationRecord] }`, newest first. `NotificationRecord` includes `id`, `dedupe_key`, `session_id`, `interaction_id`, `kind`, `title`, `body`, `priority` (`min`/`low`/`default`/`high`/`urgent`), `tags`, `click_url`, `status` (`PENDING`/`SENT`/`FAILED`/`SUPPRESSED`), `attempts`, `error`, `reason`, `created_at`, `updated_at`.
+- `GET /api/v1/notifications/settings` -> provider status plus delivery settings:
+  ```json
+  {
+    "provider": "ntfy",
+    "provider_configured": true,
+    "enabled": true,
+    "settings": {
+      "enabled": true,
+      "privacy_safe_content": true,
+      "include_project_name": false,
+      "quiet_hours_enabled": false,
+      "quiet_hours_start_minutes": 1320,
+      "quiet_hours_end_minutes": 420,
+      "quiet_hours_bypass_urgent": true,
+      "permission_reminder_ms": 60000
+    },
+    "sessions": {"<session-id>": {"muted": false, "reminders_enabled": true}}
+  }
+  ```
+- `PUT /api/v1/notifications/settings` accepts any subset of the settings fields. Quiet-hours minutes are `0..1439`; `permission_reminder_ms` is `0..3600000` (`0` disables permission reminders). Provider URL/topic/credentials are workstation-only configuration and cannot be set through this API.
+- `POST /api/v1/notifications/test` delivers a synthetic test notification. Returns `200 { "ok": true, "notification": {...} }`, `409` when no provider is configured, or `502` when provider delivery fails.
+- `PUT /api/v1/sessions/{id}/notifications` with `{"muted": bool, "reminders_enabled": bool}` stores per-session preferences; returns `{ "session": {...} }`.
+
+Behavior:
+
+- Triggers: `PermissionRequested` (high priority, permission-needed click link + reminder timer), permission reminder (urgent, only while the interaction is still pending), `InteractionExpired`, `AssistantTurnCompleted`, `TaskCompleted`, `SessionFailed`, `SessionDisconnected`.
+- Privacy-safe defaults: notification text never contains prompts, assistant responses, tool input, commands, or project paths unless explicitly disabled via workstation settings. A permission notification reads, for example, `Claude needs permission to use Bash.` Optional project-name inclusion is off by default.
+- Quiet hours suppress non-urgent notifications with reason `quiet_hours`. Urgent permission reminders bypass quiet hours when `quiet_hours_bypass_urgent` is enabled. Other suppression reasons: `provider_not_configured`, `disabled`, `session_muted`, `reminders_disabled`.
+- Delivery is written to a persisted outbox before sending. Failed provider calls retry up to `notification_max_attempts` with exponential backoff (`notification_retry_base_ms`), then remain `FAILED` with an audit entry `notification.failed`. Unsent `PENDING` rows are resumed after backend restart.
+- Deep links use `claude-remote-control://session/<percent-encoded session id>` with optional `?interaction=<percent-encoded interaction id>`. They are navigation hints only: the Android app still requires a paired device and fetches current server state; opening a link or notification action never authorizes an approval, prompt, or command.
+
 ## Health and persistence
 
 `GET /api/v1/health` returns:

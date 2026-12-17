@@ -8,14 +8,14 @@ Independent open-source remote control for Claude Code sessions in Claude Deskto
 
 ## Structure
 
-- `crates/backend/` — Rust backend (Axum, Tokio, SQLx SQLite). Modules: `model`, `state`, `store`, `config`, `hooks`, `interactions`, `auth`, `prompts`, `automation`, `api`; migrations in `migrations/`, dashboard asset in `src/dashboard.html`. Local router has hook ingest/pairing/device admin; remote router requires device auth. OpenAPI contract in `docs/openapi.yaml` is enforced by `tests/openapi_contract.rs`.
+- `crates/backend/` — Rust backend (Axum, Tokio, SQLx SQLite). Modules: `model`, `state`, `store`, `config`, `hooks`, `interactions`, `auth`, `prompts`, `automation`, `notifications`, `api`; migrations in `migrations/`, dashboard asset in `src/dashboard.html`. Local router has hook ingest/pairing/device admin; remote router requires device auth. OpenAPI contract in `docs/openapi.yaml` is enforced by `tests/openapi_contract.rs`.
 - `crates/claude-hooks/` — `crc-hook` binary: forwards hook JSON to local backend; blocks on `PermissionRequest` wait and prints exact allow/deny JSON, otherwise exits silently for local fallback.
 - `crates/windows-automation/` — `crc-uia` binary: UI Automation `submit-prompt` (active-session verification, draft protection, Send invocation) and `inspect`.
 - `mobile/` — Flutter Android app (`lib/models`, `services`, `controllers`, `screens`, `widgets`, `utils`; `test/` with fakes/widget tests). Tokens in `flutter_secure_storage`; preferences/drafts in `shared_preferences`. Android signing material lives outside Git (`mobile/android/key.properties` ignored).
 - `scripts/` — PowerShell 7 development/demo/security scripts.
 - `.githooks/` — repository-owned hooks enabled by `scripts/install-git-hooks.ps1` (`core.hooksPath`).
 - `config/` — default and example TOML templates (never real secrets/addresses).
-- `docs/` — feasibility, plan, status, threat model, decisions, API/OpenAPI, architecture, configuration. Keep synchronized with implementation.
+- `docs/` — feasibility, plan, status, threat model, decisions, API/OpenAPI, architecture, configuration, notifications. Keep synchronized with implementation.
 - `tests/fixtures/`, `tests/integration/`, `tests/e2e/` — synthetic fixtures and tests (added in later steps).
 
 ## Commands
