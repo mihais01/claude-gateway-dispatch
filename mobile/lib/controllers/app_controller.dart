@@ -47,6 +47,7 @@ class AppController extends ChangeNotifier {
   static const _workstationsKey = 'crc_workstations_v1';
   static const _activeKey = 'crc_active_workstation_v1';
   static const _themeKey = 'crc_theme_mode_v1';
+  static const _groupActivityKey = 'crc_group_activity_v1';
   static const _notificationPreferenceStorageId = 'crc_notification_prefs_v1';
 
   final CredentialStore _credentials;
@@ -77,6 +78,11 @@ class AppController extends ChangeNotifier {
   List<EventRecord> _events = [];
   final Set<int> _eventSeqs = {};
   final Map<String, List<PromptRecord>> _promptsBySession = {};
+  final Map<String, ConversationState> _conversations = {};
+  final Map<String, int> _conversationRequests = {};
+  final Set<String> _conversationDeltaInFlight = {};
+  final Map<String, Future<Uint8List>> _mediaCache = {};
+  int _workstationEpoch = 0;
   final Map<String, String> _drafts = {};
   NotificationServerState? _notificationServerState;
   final Map<String, SessionNotificationPrefs> _sessionNotificationPrefs = {};
@@ -89,6 +95,7 @@ class AppController extends ChangeNotifier {
   final Set<String> _respondingIds = {};
   final Set<String> _sendingSessions = {};
   ThemeMode _themeMode = ThemeMode.system;
+  bool _groupActivity = true;
   NotificationPreferences _notificationPreferences =
       const NotificationPreferences();
 
@@ -115,6 +122,7 @@ class AppController extends ChangeNotifier {
   AuthStatus? get auth => _auth;
   int get cursor => _cursor;
   ThemeMode get themeMode => _themeMode;
+  bool get groupConversationActivity => _groupActivity;
   NotificationPreferences get notificationPreferences => _notificationPreferences;
   NotificationServerState? get notificationServerState => _notificationServerState;
   Map<String, SessionNotificationPrefs> get sessionNotificationPrefsMap =>
@@ -135,6 +143,17 @@ class AppController extends ChangeNotifier {
   List<PromptRecord> promptsFor(String sessionId) =>
       List.unmodifiable(_promptsBySession[sessionId] ?? const <PromptRecord>[]);
 
+  ConversationState conversationFor(String sessionId) =>
+      _conversations[sessionId] ?? const ConversationState();
+
+  void _resetConversations() {
+    _workstationEpoch++;
+    _conversations.clear();
+    _conversationRequests.clear();
+    _conversationDeltaInFlight.clear();
+    _mediaCache.clear();
+  }
+
   List<Interaction> interactionsForSession(String sessionId) => _interactions
       .where((interaction) => interaction.sessionId == sessionId)
       .toList(growable: false);
@@ -151,6 +170,14 @@ class AppController extends ChangeNotifier {
       if (session.id == id) return session;
     }
     return null;
+  }
+
+  String sessionNameForInteraction(Interaction interaction) {
+    final session = sessionById(interaction.sessionId);
+    if (session != null && session.title.trim().isNotEmpty) return session.title;
+    if (interaction.sessionTitle.trim().isNotEmpty) return interaction.sessionTitle;
+    if (interaction.project.trim().isNotEmpty) return interaction.project;
+    return session?.displayName ?? interaction.sessionId;
   }
 
   List<EventRecord> eventsForSession(String sessionId) => _events
@@ -202,6 +229,8 @@ class AppController extends ChangeNotifier {
       'dark' => ThemeMode.dark,
       _ => ThemeMode.system,
     };
+    final groupActivity = await _preferences.getString(_groupActivityKey);
+    _groupActivity = groupActivity != '0';
     final notificationJson = await _preferences.getString(_notificationPreferenceStorageId);
     if (notificationJson != null && notificationJson.isNotEmpty) {
       try {
@@ -270,6 +299,7 @@ class AppController extends ChangeNotifier {
 
   void _activateWorkstation(Workstation workstation, String token) {
     _stopRealtime();
+    _resetConversations();
     _activeApi?.close();
     _activeWorkstation = workstation;
     _activeToken = token;
@@ -297,6 +327,7 @@ class AppController extends ChangeNotifier {
 
   void _deactivate() {
     _stopRealtime();
+    _resetConversations();
     _activeApi?.close();
     _activeApi = null;
     _activeToken = null;
@@ -511,6 +542,12 @@ class AppController extends ChangeNotifier {
         ThemeMode.system => 'system',
       },
     );
+  }
+
+  Future<void> setGroupConversationActivity(bool value) async {
+    _groupActivity = value;
+    _notify();
+    await _preferences.setString(_groupActivityKey, value ? '1' : '0');
   }
 
   Future<void> setNotificationPreferences(NotificationPreferences preferences) async {
@@ -728,6 +765,196 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<void> loadConversation(String sessionId) async {
+    final api = _activeApi;
+    if (api == null) return;
+    final epoch = _workstationEpoch;
+    final requestId = (_conversationRequests[sessionId] ?? 0) + 1;
+    _conversationRequests[sessionId] = requestId;
+    final current = _conversations[sessionId] ?? const ConversationState();
+    _conversations[sessionId] = current.copyWith(
+      loading: true,
+      loadingOlder: false,
+      error: null,
+    );
+    _notify();
+    try {
+      final page = await api.getConversation(sessionId);
+      if (_disposed ||
+          epoch != _workstationEpoch ||
+          _conversationRequests[sessionId] != requestId) {
+        return;
+      }
+      _conversations[sessionId] = ConversationState(
+        items: page.items,
+        available: page.available,
+        loaded: true,
+        hasMore: page.hasMore,
+        beforeCursor: page.beforeCursor,
+        afterCursor: page.afterCursor,
+      );
+      _notify();
+    } on ApiException catch (error) {
+      if (_disposed ||
+          epoch != _workstationEpoch ||
+          _conversationRequests[sessionId] != requestId) {
+        return;
+      }
+      if (error.isUnauthorized) {
+        _handleUnauthorized();
+        return;
+      }
+      final previous = _conversations[sessionId] ?? const ConversationState();
+      _conversations[sessionId] = previous.copyWith(
+        loading: false,
+        loadingOlder: false,
+        error: error.message,
+      );
+      _notify();
+    } catch (_) {
+      if (_disposed ||
+          epoch != _workstationEpoch ||
+          _conversationRequests[sessionId] != requestId) {
+        return;
+      }
+      final previous = _conversations[sessionId] ?? const ConversationState();
+      _conversations[sessionId] = previous.copyWith(
+        loading: false,
+        loadingOlder: false,
+        error: 'Could not load the conversation.',
+      );
+      _notify();
+    }
+  }
+
+  Future<void> refreshConversationDelta(String sessionId) async {
+    final api = _activeApi;
+    if (api == null || _phase != AppPhase.ready) return;
+    final state = _conversations[sessionId];
+    if (state == null || !state.loaded) return;
+    if (!state.available) {
+      await loadConversation(sessionId);
+      return;
+    }
+    var cursor = state.afterCursor;
+    if (cursor == null) return;
+    if (!_conversationDeltaInFlight.add(sessionId)) return;
+    final epoch = _workstationEpoch;
+    try {
+      for (var pageIndex = 0; pageIndex < 20 && cursor != null; pageIndex++) {
+        final page = await api.getConversation(sessionId, after: cursor);
+        if (_disposed || epoch != _workstationEpoch || _phase != AppPhase.ready) {
+          return;
+        }
+        final current = _conversations[sessionId];
+        if (current == null || !current.loaded || current.afterCursor != cursor) {
+          return;
+        }
+        _conversations[sessionId] = current.copyWith(
+          items: _mergeConversationItems(current.items, page.items),
+          available: page.available,
+          afterCursor: page.afterCursor ?? current.afterCursor,
+          error: null,
+        );
+        _notify();
+        final next = page.hasMore ? page.afterCursor : null;
+        if (next == null || next == cursor) break;
+        cursor = next;
+      }
+    } on ApiException catch (error) {
+      if (_disposed || epoch != _workstationEpoch) return;
+      if (error.isUnauthorized) {
+        _handleUnauthorized();
+        return;
+      }
+      if (error.isConflict || error.code == 'cursor_stale') {
+        await loadConversation(sessionId);
+      }
+    } catch (_) {
+      // Keep the loaded conversation on transient poll failures.
+    } finally {
+      _conversationDeltaInFlight.remove(sessionId);
+    }
+  }
+
+  Future<void> loadOlderConversation(String sessionId) async {
+    final api = _activeApi;
+    if (api == null || _phase != AppPhase.ready) return;
+    final state = _conversations[sessionId];
+    if (state == null ||
+        !state.loaded ||
+        state.loading ||
+        state.loadingOlder ||
+        !state.hasMore) {
+      return;
+    }
+    final cursor = state.beforeCursor;
+    if (cursor == null) return;
+    final epoch = _workstationEpoch;
+    _conversations[sessionId] = state.copyWith(loadingOlder: true);
+    _notify();
+    try {
+      final page = await api.getConversation(sessionId, before: cursor);
+      if (_disposed || epoch != _workstationEpoch) return;
+      final current = _conversations[sessionId];
+      if (current == null || current.beforeCursor != cursor) return;
+      final existingIds = current.items.map((item) => item.id).toSet();
+      final older =
+          page.items.where((item) => !existingIds.contains(item.id)).toList();
+      _conversations[sessionId] = current.copyWith(
+        items: [...older, ...current.items],
+        hasMore: page.hasMore,
+        beforeCursor: page.beforeCursor,
+        loadingOlder: false,
+        error: null,
+      );
+      _notify();
+    } on ApiException catch (error) {
+      if (_disposed || epoch != _workstationEpoch) return;
+      if (error.isUnauthorized) {
+        _handleUnauthorized();
+        return;
+      }
+      if (error.isConflict || error.code == 'cursor_stale') {
+        await loadConversation(sessionId);
+        return;
+      }
+      final current = _conversations[sessionId];
+      if (current != null) {
+        _conversations[sessionId] = current.copyWith(loadingOlder: false);
+        _notify();
+      }
+    } catch (_) {
+      if (_disposed || epoch != _workstationEpoch) return;
+      final current = _conversations[sessionId];
+      if (current != null) {
+        _conversations[sessionId] = current.copyWith(loadingOlder: false);
+        _notify();
+      }
+    }
+  }
+
+  List<ConversationItem> _mergeConversationItems(
+    List<ConversationItem> existing,
+    List<ConversationItem> incoming,
+  ) {
+    if (incoming.isEmpty) return existing;
+    final merged = existing.toList();
+    final indexById = <String, int>{
+      for (var index = 0; index < merged.length; index++) merged[index].id: index,
+    };
+    for (final item in incoming) {
+      final index = indexById[item.id];
+      if (index != null) {
+        merged[index] = item;
+      } else {
+        indexById[item.id] = merged.length;
+        merged.add(item);
+      }
+    }
+    return merged;
+  }
+
   void _sortSessions() {
     _sessions.sort((a, b) => b.lastActivity.compareTo(a.lastActivity));
   }
@@ -853,6 +1080,7 @@ class AppController extends ChangeNotifier {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
     _realtime.disconnect();
+    _resetConversations();
     _activeApi?.close();
     _activeApi = null;
     _phase = AppPhase.unauthorized;
@@ -911,9 +1139,16 @@ class AppController extends ChangeNotifier {
       _deferredPromptSessions.add(event.sessionId);
       _deferredNeedsSessions = true;
     }
-    if (event.kind.startsWith('Permission') || event.kind.startsWith('Interaction')) {
+    if (event.kind.startsWith('Permission') ||
+        event.kind.startsWith('Interaction') ||
+        event.kind == 'QuestionRequested' ||
+        event.kind == 'PlanApprovalRequested') {
       _deferredNeedsInteractions = true;
       _deferredNeedsSessions = true;
+    }
+    if (event.kind == 'SessionTitleUpdated') {
+      _deferredNeedsSessions = true;
+      _deferredNeedsInteractions = true;
     }
     if (event.kind == 'SessionStarted' ||
         event.kind == 'AssistantTurnCompleted' ||
@@ -924,7 +1159,27 @@ class AppController extends ChangeNotifier {
         event.kind == 'PromptConfirmed') {
       _deferredNeedsSessions = true;
     }
+    if (_isConversationEvent(event.kind) &&
+        (_conversations[event.sessionId]?.loaded ?? false)) {
+      unawaited(refreshConversationDelta(event.sessionId));
+    }
     _scheduleDeferredRefresh();
+  }
+
+  bool _isConversationEvent(String kind) {
+    return kind.startsWith('Prompt') ||
+        kind == 'ToolExecutionStarted' ||
+        kind == 'ToolExecutionCompleted' ||
+        kind == 'ToolExecutionFailed' ||
+        kind == 'AssistantTurnCompleted' ||
+        kind == 'PermissionRequested' ||
+        kind == 'QuestionRequested' ||
+        kind == 'PlanApprovalRequested' ||
+        kind == 'TaskCompleted' ||
+        kind == 'SessionStarted' ||
+        kind == 'SessionEnded' ||
+        kind == 'SessionFailed' ||
+        kind == 'SessionDisconnected';
   }
 
   void _scheduleDeferredRefresh() {
@@ -1029,12 +1284,13 @@ class AppController extends ChangeNotifier {
     String sessionId,
     String prompt, {
     String? clientRequestId,
+    List<String> attachmentIds = const [],
   }) async {
     final api = _activeApi;
     if (api == null) {
       throw const ApiException(null, 'unauthorized', 'Not connected to a workstation');
     }
-    if (prompt.trim().isEmpty) {
+    if (prompt.trim().isEmpty && attachmentIds.isEmpty) {
       throw const ApiException(null, 'invalid_prompt', 'Prompt must not be empty');
     }
     if (_sendingSessions.contains(sessionId)) {
@@ -1047,6 +1303,7 @@ class AppController extends ChangeNotifier {
         sessionId: sessionId,
         prompt: prompt,
         clientRequestId: clientRequestId ?? _newRequestId(),
+        attachmentIds: attachmentIds,
       );
       final list = List<PromptRecord>.from(_promptsBySession[sessionId] ?? const []);
       list.removeWhere((item) => item.id == result.prompt.id);
@@ -1067,6 +1324,55 @@ class AppController extends ChangeNotifier {
   }
 
   String retryPromptText(PromptRecord prompt) => prompt.prompt;
+
+  Future<AttachmentInfo> uploadAttachment(
+    String sessionId, {
+    required String filename,
+    required String mediaType,
+    required Uint8List bytes,
+  }) async {
+    final api = _activeApi;
+    if (api == null) {
+      throw const ApiException(null, 'unauthorized', 'Not connected to a workstation');
+    }
+    try {
+      return await api.uploadAttachment(
+        sessionId,
+        filename: filename,
+        mediaType: mediaType,
+        bytes: bytes,
+      );
+    } on ApiException catch (error) {
+      if (error.isUnauthorized) _handleUnauthorized();
+      rethrow;
+    }
+  }
+
+  Future<Uint8List> loadMediaBytes(
+    String sessionId,
+    String mediaId, {
+    bool attachment = false,
+  }) {
+    final key = '${attachment ? 'a' : 'm'}:$sessionId:$mediaId';
+    final cached = _mediaCache[key];
+    if (cached != null) return cached;
+    final api = _activeApi;
+    if (api == null) {
+      return Future.error(
+        const ApiException(null, 'unauthorized', 'Not connected to a workstation'),
+      );
+    }
+    final future = (attachment
+            ? api.getAttachmentBytes(sessionId, mediaId)
+            : api.getMediaBytes(sessionId, mediaId))
+        .catchError((Object error) {
+      _mediaCache.remove(key);
+      if (error is ApiException && error.isUnauthorized) _handleUnauthorized();
+      throw error;
+    });
+    _mediaCache[key] = future;
+    return future;
+  }
 
   @override
   void dispose() {

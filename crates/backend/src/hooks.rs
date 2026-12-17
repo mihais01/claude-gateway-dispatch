@@ -8,6 +8,9 @@ use crate::model::*;
 use crate::notifications::{notify_for_event, notify_permission_requested};
 use crate::prompts::confirm_prompt_from_hook;
 use crate::state::*;
+use crate::titles::{
+    announce_session_title_change, is_local_transcript_path, resolve_desktop_title,
+};
 use axum::{
     extract::{ConnectInfo, Query, State},
     http::StatusCode,
@@ -119,7 +122,10 @@ pub(crate) async fn ingest_hook(
     let transcript_path = str_field(&payload, "transcript_path")
         .unwrap_or("")
         .to_string();
-    if !transcript_path.is_empty() && !valid_hook_text(&transcript_path, 4096, true) {
+    if !transcript_path.is_empty()
+        && (!valid_hook_text(&transcript_path, 4096, true)
+            || !is_local_transcript_path(&transcript_path))
+    {
         return (StatusCode::BAD_REQUEST, "invalid transcript_path").into_response();
     }
     if let Some(tool_name) = str_field(&payload, "tool_name") {
@@ -144,7 +150,32 @@ pub(crate) async fn ingest_hook(
         }
     }
 
+    // AskUserQuestion/ExitPlanMode permission requests are handled by the exact
+    // PreToolUse hook path. A PermissionRequest for either tool is a duplicate
+    // (for example after a PreToolUse local fallback); never turn it into a
+    // generic permission interaction with raw tool JSON.
+    if hook_event == "PermissionRequest"
+        && matches!(
+            str_field(&payload, "tool_name"),
+            Some("AskUserQuestion" | "ExitPlanMode")
+        )
+    {
+        tracing::debug!(%session_id, "ignoring duplicate PermissionRequest for interactive PreToolUse tool");
+        return StatusCode::NO_CONTENT.into_response();
+    }
+
+    let desktop_title = if transcript_path.is_empty() {
+        None
+    } else {
+        let transcript_path = transcript_path.clone();
+        let session_id = session_id.clone();
+        tokio::task::spawn_blocking(move || resolve_desktop_title(&transcript_path, &session_id))
+            .await
+            .unwrap_or(None)
+    };
+
     let mut new_interaction: Option<Interaction> = None;
+    let mut title_changed = false;
     let seq: u64;
     let event: Event;
     let session_snapshot: Option<Session>;
@@ -152,11 +183,12 @@ pub(crate) async fn ingest_hook(
         let mut inner = state.inner.write().await;
         if !inner.sessions.contains_key(&session_id) {
             let project = project_name(&cwd);
+            let title = desktop_title.clone().unwrap_or_else(|| project.clone());
             inner.sessions.insert(
                 session_id.clone(),
                 Session {
                     id: session_id.clone(),
-                    title: project.clone(),
+                    title,
                     project,
                     cwd: cwd.clone(),
                     state: SessionState::Starting,
@@ -189,6 +221,12 @@ pub(crate) async fn ingest_hook(
             if !transcript_path.is_empty() {
                 session.transcript_path = transcript_path.clone();
             }
+            if let Some(title) = &desktop_title {
+                if session.title != *title {
+                    title_changed = true;
+                    session.title = title.clone();
+                }
+            }
 
             match hook_event.as_str() {
                 "SessionStart" => {
@@ -205,7 +243,9 @@ pub(crate) async fn ingest_hook(
                     session.last_assistant.clear();
                     session.current_tool = None;
                     session.pending_interaction = None;
-                    if session.title == session.project || session.title.is_empty() {
+                    if desktop_title.is_none()
+                        && (session.title == session.project || session.title.is_empty())
+                    {
                         let title = preview(prompt, 60);
                         if !title.is_empty() {
                             session.title = title;
@@ -472,6 +512,13 @@ pub(crate) async fn ingest_hook(
         }
         session_snapshot = inner.sessions.get(&session_id).cloned();
     }
+    let changed_title = if title_changed {
+        session_snapshot
+            .as_ref()
+            .map(|session| (session.id.clone(), session.title.clone()))
+    } else {
+        None
+    };
 
     if let Some(session) = &session_snapshot {
         if let Err(error) = state.save_session(session).await {
@@ -493,6 +540,9 @@ pub(crate) async fn ingest_hook(
         let interaction_for_notify = interaction.clone();
         let rx = register_interaction(&state, interaction).await;
         state.publish_event(event).await;
+        if let Some((id, title)) = &changed_title {
+            announce_session_title_change(&state, id, title).await;
+        }
         if let Some(key) = dedupe_key.as_deref() {
             state.hook_dedupe_record(key, seq).await;
         }
@@ -528,6 +578,9 @@ pub(crate) async fn ingest_hook(
     } else {
         let event_for_notify = event.clone();
         state.publish_event(event).await;
+        if let Some((id, title)) = &changed_title {
+            announce_session_title_change(&state, id, title).await;
+        }
         if let Some(key) = dedupe_key.as_deref() {
             state.hook_dedupe_record(key, seq).await;
         }

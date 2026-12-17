@@ -19,6 +19,39 @@ use tower::ServiceExt;
 
 const LOOPBACK: &str = "127.0.0.1:50000";
 
+#[tokio::test]
+async fn permission_request_hook_ignores_ask_user_question_and_exit_plan_mode() {
+    let (state, _rx) = new_state_with(config(), Arc::new(NoopSubmitter));
+    let router = build_local_router(state);
+    for (tool, input) in [
+        (
+            "AskUserQuestion",
+            json!({"questions":[{"question":"Q?","header":"H","options":[{"label":"A","description":""}],"multiSelect":false}]}),
+        ),
+        ("ExitPlanMode", json!({"plan":"# Mock plan"})),
+    ] {
+        let (status, body) = hook(
+            &router,
+            "session-1",
+            "PermissionRequest",
+            json!({"tool_name": tool, "tool_input": input, "tool_use_id": format!("call-{tool}")}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "tool {tool}");
+        assert!(body.is_null());
+    }
+    let (_, pending) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/interactions?status=pending",
+        None,
+    )
+    .await;
+    assert!(pending["interactions"].as_array().unwrap().is_empty());
+    let (_, sessions) = send_json(&router, Method::GET, "/api/v1/sessions", None).await;
+    assert!(sessions["sessions"].as_array().unwrap().is_empty());
+}
+
 struct NoopSubmitter;
 
 impl PromptSubmitter for NoopSubmitter {

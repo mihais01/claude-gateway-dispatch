@@ -117,6 +117,103 @@ class _PermissionScreenState extends State<PermissionScreen> {
     }
   }
 
+  Widget _decisionCard(
+    BuildContext context,
+    Interaction interaction, {
+    required bool disabled,
+    required bool busy,
+    required bool expired,
+    required String rejectLabel,
+    required String approveLabel,
+    required String expiredMessage,
+  }) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Decision',
+              style: theme.textTheme.titleSmall
+                  ?.copyWith(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Approval applies only to this request. Persistent permission changes are not offered.',
+              style: theme.textTheme.bodySmall
+                  ?.copyWith(color: scheme.onSurfaceVariant),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('permission-reject-message'),
+              controller: _rejectController,
+              enabled: !disabled,
+              maxLines: 3,
+              minLines: 2,
+              maxLength: 2000,
+              decoration: const InputDecoration(
+                labelText: 'Explanation when rejecting (optional)',
+                hintText: 'Sent to Claude if you reject',
+                counterText: '',
+              ),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              ErrorBanner(_error!),
+            ],
+            if (expired) ...[
+              const SizedBox(height: 8),
+              ErrorBanner(expiredMessage),
+            ],
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    key: const Key('permission-reject-btn'),
+                    onPressed: disabled
+                        ? null
+                        : () => _respond(interaction, 'reject'),
+                    icon: const Icon(Icons.block),
+                    label: Text(rejectLabel),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size.fromHeight(48),
+                      foregroundColor: scheme.error,
+                      side: BorderSide(color: scheme.error.withValues(alpha: 0.5)),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: FilledButton.icon(
+                    key: const Key('permission-approve-btn'),
+                    onPressed: disabled
+                        ? null
+                        : () => _respond(interaction, 'approve'),
+                    icon: busy
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.check),
+                    label: Text(approveLabel),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size.fromHeight(48),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final controller = AppScope.of(context);
@@ -137,6 +234,9 @@ class _PermissionScreenState extends State<PermissionScreen> {
     final expired = DateTime.now().isAfter(interaction.expiresAt);
     final disabled = busy || expired;
     final suggestions = interaction.permissionSuggestions;
+    final sessionName = controller.sessionNameForInteraction(interaction);
+    final showProject = interaction.project.isNotEmpty &&
+        interaction.project != sessionName;
 
     return Scaffold(
       appBar: AppBar(
@@ -155,7 +255,9 @@ class _PermissionScreenState extends State<PermissionScreen> {
                     children: [
                       Expanded(
                         child: Text(
-                          interaction.project,
+                          sessionName,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.titleMedium
                               ?.copyWith(fontWeight: FontWeight.w700),
                         ),
@@ -163,12 +265,14 @@ class _PermissionScreenState extends State<PermissionScreen> {
                       InteractionStatusBadge(interaction.status),
                     ],
                   ),
-                  const SizedBox(height: 2),
-                  Text(
-                    interaction.sessionTitle,
-                    style: theme.textTheme.bodyMedium
-                        ?.copyWith(color: scheme.onSurfaceVariant),
-                  ),
+                  if (showProject) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      interaction.project,
+                      style: theme.textTheme.bodyMedium
+                          ?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ],
                   const SizedBox(height: 10),
                   InfoRow('Session', interaction.sessionId, monospace: true),
                   InfoRow('Request', interaction.id, monospace: true),
@@ -227,7 +331,64 @@ class _PermissionScreenState extends State<PermissionScreen> {
                 },
               ),
             )
-          else ...[
+          else if (interaction.kind == 'plan') ...[
+            const SizedBox(height: 12),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Plan for approval',
+                            style: theme.textTheme.titleSmall
+                                ?.copyWith(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: scheme.tertiaryContainer,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            interaction.toolName,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontFamily: 'monospace',
+                              fontWeight: FontWeight.w700,
+                              color: scheme.onTertiaryContainer,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (interaction.planFilePath.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      InfoRow('Plan file', interaction.planFilePath, monospace: true),
+                    ],
+                    const SizedBox(height: 10),
+                    MarkdownText(interaction.planText),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            _decisionCard(
+              context,
+              interaction,
+              disabled: disabled,
+              busy: busy,
+              expired: expired,
+              rejectLabel: 'Reject plan',
+              approveLabel: 'Approve plan',
+              expiredMessage:
+                  'This plan request expired. Claude Code falls back to its local plan prompt.',
+            ),
+          ] else ...[
             const SizedBox(height: 12),
             Card(
               child: Padding(
@@ -347,90 +508,16 @@ class _PermissionScreenState extends State<PermissionScreen> {
               ),
             ),
             const SizedBox(height: 12),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Decision',
-                      style: theme.textTheme.titleSmall
-                          ?.copyWith(fontWeight: FontWeight.w700),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      'Approval applies only to this request. Persistent permission changes are not offered.',
-                      style: theme.textTheme.bodySmall
-                          ?.copyWith(color: scheme.onSurfaceVariant),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      key: const Key('permission-reject-message'),
-                      controller: _rejectController,
-                      enabled: !disabled,
-                      maxLines: 3,
-                      minLines: 2,
-                      maxLength: 2000,
-                      decoration: const InputDecoration(
-                        labelText: 'Explanation when rejecting (optional)',
-                        hintText: 'Sent to Claude if you reject',
-                        counterText: '',
-                      ),
-                    ),
-                    if (_error != null) ...[
-                      const SizedBox(height: 8),
-                      ErrorBanner(_error!),
-                    ],
-                    if (expired) ...[
-                      const SizedBox(height: 8),
-                      ErrorBanner(
-                        'This request expired. Claude Code falls back to its local permission prompt.',
-                      ),
-                    ],
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            key: const Key('permission-reject-btn'),
-                            onPressed: disabled
-                                ? null
-                                : () => _respond(interaction, 'reject'),
-                            icon: const Icon(Icons.block),
-                            label: const Text('Reject'),
-                            style: OutlinedButton.styleFrom(
-                              minimumSize: const Size.fromHeight(48),
-                              foregroundColor: scheme.error,
-                              side: BorderSide(color: scheme.error.withValues(alpha: 0.5)),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: FilledButton.icon(
-                            key: const Key('permission-approve-btn'),
-                            onPressed: disabled
-                                ? null
-                                : () => _respond(interaction, 'approve'),
-                            icon: busy
-                                ? const SizedBox(
-                                    width: 16,
-                                    height: 16,
-                                    child: CircularProgressIndicator(strokeWidth: 2),
-                                  )
-                                : const Icon(Icons.check),
-                            label: const Text('Approve once'),
-                            style: FilledButton.styleFrom(
-                              minimumSize: const Size.fromHeight(48),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
+            _decisionCard(
+              context,
+              interaction,
+              disabled: disabled,
+              busy: busy,
+              expired: expired,
+              rejectLabel: 'Reject',
+              approveLabel: 'Approve once',
+              expiredMessage:
+                  'This request expired. Claude Code falls back to its local permission prompt.',
             ),
           ],
         ],

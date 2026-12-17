@@ -14,6 +14,10 @@ const EXPECTED_OPERATIONS: &[(&str, &str)] = &[
     ("/api/v1/hooks/ingest", "post"),
     ("/api/v1/sessions", "get"),
     ("/api/v1/sessions/{id}", "get"),
+    ("/api/v1/sessions/{id}/conversation", "get"),
+    ("/api/v1/sessions/{id}/attachments", "post"),
+    ("/api/v1/sessions/{id}/attachments/{attachment_id}", "get"),
+    ("/api/v1/sessions/{id}/media/{media_id}", "get"),
     ("/api/v1/sessions/{id}/prompts", "get"),
     ("/api/v1/sessions/{id}/prompts", "post"),
     ("/api/v1/prompts/{id}", "get"),
@@ -142,7 +146,7 @@ fn operations_have_responses_and_expected_security() {
         if *path == "/api/v1/ws" {
             assert!(operation["responses"].get("101").is_some());
         } else {
-            let has_success = ["200", "202", "204"]
+            let has_success = ["200", "201", "202", "204"]
                 .iter()
                 .any(|code| operation["responses"].get(*code).is_some());
             assert!(has_success, "no success response for {method} {path}");
@@ -204,6 +208,11 @@ fn path_parameters_are_declared_and_schemas_present() {
         "Health",
         "Session",
         "SessionState",
+        "ConversationBlock",
+        "ConversationItem",
+        "ConversationPage",
+        "AttachmentInfo",
+        "MediaRef",
         "Event",
         "Interaction",
         "PromptRecord",

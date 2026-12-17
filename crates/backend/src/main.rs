@@ -5,8 +5,8 @@
 //! optional authenticated remote listeners, and shuts down gracefully.
 
 use crc_backend::{
-    build_local_router, build_remote_router, expire_interactions, load_config,
-    open_persistent_state_with_notifications,
+    build_local_router, build_remote_router, cleanup_expired_attachments, expire_interactions,
+    load_config, open_persistent_state_with_notifications, refresh_session_titles,
 };
 use std::net::SocketAddr;
 use std::path::Path;
@@ -108,6 +108,17 @@ async fn main() {
         }
     });
 
+    // Periodic Claude Desktop session-name sync (renames emit no hook event).
+    let title_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            refresh_session_titles(&title_state, None).await;
+        }
+    });
+
     // Periodic retention cleanup (every 6 hours).
     let retention_state = state.clone();
     tokio::spawn(async move {
@@ -119,6 +130,7 @@ async fn main() {
             if events > 0 || dedupe > 0 {
                 tracing::info!(events, dedupe, "retention cleanup completed");
             }
+            cleanup_expired_attachments(&retention_state).await;
         }
     });
 

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter_test/flutter_test.dart';
@@ -319,6 +320,8 @@ void main() {
     await settle();
     harness.controller.updateDraft('session-1', 'persisted draft');
     await harness.controller.setThemeMode(ThemeMode.light);
+    expect(harness.controller.groupConversationActivity, isTrue);
+    await harness.controller.setGroupConversationActivity(false);
     await harness.controller.setNotificationPreferences(
       const NotificationPreferences(
         privacySafeContent: false,
@@ -340,6 +343,7 @@ void main() {
     await restored.controller.loadDraft('session-1');
     expect(restored.controller.draftFor('session-1'), 'persisted draft');
     expect(restored.controller.themeMode, ThemeMode.light);
+    expect(restored.controller.groupConversationActivity, isFalse);
     expect(restored.controller.notificationPreferences.includeProjectName, isTrue);
     expect(restored.controller.notificationPreferences.privacySafeContent, isFalse);
     expect(restored.controller.notificationPreferences.quietHoursStartMinutes, 1380);
@@ -466,6 +470,236 @@ void main() {
       throwsA(isA<ApiException>().having((e) => e.statusCode, 'status', 502)),
     );
     expect(harness.controller.sendingTestNotification, isFalse);
+    harness.controller.dispose();
+  });
+
+  test('question and plan request events refresh pending interactions', () async {
+    final backend = FakeBackend()..sessions = [makeSession()];
+    final realtime = FakeRealtimeClient();
+    final harness = ControllerHarness(backend: backend, realtime: realtime);
+    harness.build();
+    await harness.controller.init();
+    await harness.controller.pair(
+      baseUrl: backend.baseUrl,
+      code: 'ABCD-EFGH',
+      deviceName: 'Phone',
+    );
+    await settle();
+    expect(harness.controller.pendingInteractions, isEmpty);
+
+    final question = makeInteraction(
+      id: 'q-1',
+      kind: 'question',
+      toolName: 'AskUserQuestion',
+      summary: 'AskUserQuestion: Pick one',
+      toolInput: {
+        'questions': [
+          {
+            'question': 'Pick one',
+            'header': 'Pick',
+            'options': [
+              {'label': 'A', 'description': ''},
+              {'label': 'B', 'description': ''},
+            ],
+            'multiSelect': false,
+          },
+        ],
+      },
+    );
+    backend.interactions = [question];
+    realtime.emitEvent(
+      EventRecord(
+        seq: 1,
+        tsMs: 1,
+        sessionId: 'session-1',
+        kind: 'QuestionRequested',
+        summary: 'AskUserQuestion: Pick one',
+        detail: null,
+      ),
+    );
+    await settle(250);
+    expect(harness.controller.pendingInteractions.single.id, 'q-1');
+
+    final plan = makeInteraction(
+      id: 'p-1',
+      kind: 'plan',
+      toolName: 'ExitPlanMode',
+      summary: 'ExitPlanMode: # Mock plan',
+      toolInput: {'plan': '# Mock plan\n\n- step'},
+    );
+    backend.interactions = [plan];
+    realtime.emitEvent(
+      EventRecord(
+        seq: 2,
+        tsMs: 2,
+        sessionId: 'session-1',
+        kind: 'PlanApprovalRequested',
+        summary: 'ExitPlanMode: # Mock plan',
+        detail: null,
+      ),
+    );
+    await settle(250);
+    expect(harness.controller.pendingInteractions.single.id, 'p-1');
+    harness.controller.dispose();
+  });
+
+  test('conversation loads, paginates, merges deltas, and reacts to events', () async {
+    final base = DateTime(2026, 12, 17, 10, 0, 0);
+    final backend = FakeBackend()
+      ..sessions = [makeSession()]
+      ..conversations['session-1'] = [
+        for (var i = 0; i < 60; i++)
+          makeUserMessage(
+            'user:u$i',
+            'Message $i',
+            tsMs: base.add(Duration(seconds: i)).millisecondsSinceEpoch,
+          ),
+      ];
+    final realtime = FakeRealtimeClient();
+    final harness = ControllerHarness(backend: backend, realtime: realtime);
+    harness.build();
+    await harness.controller.init();
+    await harness.controller.pair(
+      baseUrl: backend.baseUrl,
+      code: 'ABCD-EFGH',
+      deviceName: 'Phone',
+    );
+    await settle();
+
+    expect(harness.controller.conversationFor('session-1').loaded, isFalse);
+    await harness.controller.loadConversation('session-1');
+    var state = harness.controller.conversationFor('session-1');
+    expect(state.loaded, isTrue);
+    expect(state.available, isTrue);
+    expect(state.items, hasLength(50));
+    expect(state.hasMore, isTrue);
+    expect(state.items.first.id, 'user:u10');
+    expect(state.afterCursor, 'idx:60');
+
+    await harness.controller.loadOlderConversation('session-1');
+    state = harness.controller.conversationFor('session-1');
+    expect(state.items, hasLength(60));
+    expect(state.items.first.id, 'user:u0');
+    expect(state.hasMore, isFalse);
+    expect(backend.conversationBeforeCalls, 1);
+
+    backend.conversations['session-1']!.add(
+      makeAssistantMessage(
+        'assistant:m1',
+        const [ConversationBlock(type: 'text', text: 'New reply')],
+        messageId: 'm1',
+        tsMs: base.add(const Duration(seconds: 70)).millisecondsSinceEpoch,
+      ),
+    );
+    await harness.controller.refreshConversationDelta('session-1');
+    state = harness.controller.conversationFor('session-1');
+    expect(state.items, hasLength(61));
+    expect(state.items.last.id, 'assistant:m1');
+    expect(backend.conversationAfterCalls, 1);
+
+    backend.conversations['session-1']!.add(
+      makeUserMessage(
+        'user:u61',
+        'Follow up',
+        tsMs: base.add(const Duration(seconds: 80)).millisecondsSinceEpoch,
+      ),
+    );
+    realtime.emitEvent(
+      EventRecord(
+        seq: 1,
+        tsMs: 1,
+        sessionId: 'session-1',
+        kind: 'AssistantTurnCompleted',
+        summary: 'done',
+        detail: null,
+      ),
+    );
+    await settle(250);
+    expect(harness.controller.conversationFor('session-1').items, hasLength(62));
+
+    backend.nextConversationErrorStatus = 409;
+    backend.nextConversationErrorMessage = 'cursor stale';
+    backend.conversations['session-1'] = [
+      makeUserMessage(
+        'user:new',
+        'Replaced transcript',
+        tsMs: base.add(const Duration(seconds: 90)).millisecondsSinceEpoch,
+      ),
+    ];
+    await harness.controller.refreshConversationDelta('session-1');
+    state = harness.controller.conversationFor('session-1');
+    expect(state.items.single.id, 'user:new');
+    expect(state.error, isNull);
+
+    backend.conversationAvailable = false;
+    await harness.controller.loadConversation('session-1');
+    expect(harness.controller.conversationFor('session-1').available, isFalse);
+    expect(harness.controller.conversationFor('session-1').items, isEmpty);
+
+    harness.controller.dispose();
+  });
+
+  test('attachments upload, media bytes cache, and attachment-only prompts', () async {
+    final backend = FakeBackend()..sessions = [makeSession()];
+    final harness = ControllerHarness(backend: backend);
+    harness.build();
+    await harness.controller.init();
+    await harness.controller.pair(
+      baseUrl: backend.baseUrl,
+      code: 'ABCD-EFGH',
+      deviceName: 'Phone',
+    );
+    await settle();
+
+    final bytes = Uint8List.fromList([1, 2, 3, 4]);
+    final uploaded = await harness.controller.uploadAttachment(
+      'session-1',
+      filename: 'notes.txt',
+      mediaType: 'text/plain',
+      bytes: bytes,
+    );
+    expect(uploaded.filename, 'notes.txt');
+    expect(backend.attachmentBytes[uploaded.id], bytes);
+
+    expect(
+      await harness.controller.loadMediaBytes('session-1', uploaded.id, attachment: true),
+      bytes,
+    );
+    expect(
+      await harness.controller.loadMediaBytes('session-1', uploaded.id, attachment: true),
+      bytes,
+    );
+    expect(
+      backend.requests
+          .where((request) =>
+              request.method == 'GET' &&
+              request.url.contains('/attachments/${uploaded.id}'))
+          .length,
+      1,
+    );
+
+    backend.mediaBytes['media-1'] = bytes;
+    expect(await harness.controller.loadMediaBytes('session-1', 'media-1'), bytes);
+    await expectLater(
+      harness.controller.loadMediaBytes('session-1', 'missing'),
+      throwsA(isA<ApiException>().having((e) => e.statusCode, 'status', 404)),
+    );
+    backend.mediaBytes['missing'] = bytes;
+    expect(await harness.controller.loadMediaBytes('session-1', 'missing'), bytes);
+
+    final prompt = await harness.controller.submitPrompt(
+      'session-1',
+      '',
+      attachmentIds: [uploaded.id],
+    );
+    expect(prompt.prompt, 'Please inspect the attached file(s).');
+    expect(prompt.attachments.single.id, uploaded.id);
+    expect(await harness.controller.loadMediaBytes('session-1', 'media-1'), bytes);
+
+    await expectLater(
+      harness.controller.submitPrompt('session-1', '   '),
+      throwsA(isA<ApiException>().having((e) => e.code, 'code', 'invalid_prompt')),
+    );
     harness.controller.dispose();
   });
 

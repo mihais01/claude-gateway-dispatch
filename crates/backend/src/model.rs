@@ -59,6 +59,92 @@ pub struct Event {
     pub detail: Option<Value>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachmentInfo {
+    pub id: String,
+    pub session_id: String,
+    pub filename: String,
+    pub media_type: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaRef {
+    pub id: String,
+    pub media_type: Option<String>,
+    pub name: Option<String>,
+    pub byte_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConversationPage {
+    pub session_id: String,
+    pub available: bool,
+    pub items: Vec<ConversationItem>,
+    pub has_more: bool,
+    pub before_cursor: Option<String>,
+    pub after_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConversationItem {
+    UserMessage {
+        id: String,
+        ts_ms: u64,
+        blocks: Vec<ConversationBlock>,
+    },
+    AssistantMessage {
+        id: String,
+        message_id: String,
+        ts_ms: u64,
+        blocks: Vec<ConversationBlock>,
+    },
+    ToolResult {
+        id: String,
+        tool_use_id: String,
+        ts_ms: u64,
+        content: String,
+        is_error: bool,
+        truncated: bool,
+        image_count: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<MediaRef>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ConversationBlock {
+    Text {
+        text: String,
+        truncated: bool,
+    },
+    Thinking {
+        text: String,
+        truncated: bool,
+    },
+    Image {
+        media_type: Option<String>,
+        media_id: Option<String>,
+        byte_size: Option<u64>,
+    },
+    Document {
+        media_id: Option<String>,
+        name: String,
+        media_type: Option<String>,
+        byte_size: Option<u64>,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum InteractionStatus {
@@ -122,6 +208,8 @@ pub struct PromptRecord {
     pub claude_prompt_id: Option<String>,
     pub error: Option<String>,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentInfo>,
 }
 
 impl SessionState {

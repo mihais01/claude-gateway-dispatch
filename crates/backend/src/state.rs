@@ -49,6 +49,7 @@ pub struct Config {
     pub notification_quiet_hours_bypass_urgent: bool,
     pub notification_max_attempts: u32,
     pub notification_retry_base_ms: u64,
+    pub uploads_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Config {
@@ -77,6 +78,7 @@ impl Default for Config {
             notification_quiet_hours_bypass_urgent: true,
             notification_max_attempts: 3,
             notification_retry_base_ms: 1000,
+            uploads_dir: None,
         }
     }
 }
@@ -162,6 +164,7 @@ pub struct AppState {
     pub(crate) notification_dedupe: RwLock<HashSet<String>>,
     pub(crate) next_notification_id: AtomicI64,
     pub(crate) notification_reminders: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    pub(crate) title_cache: Mutex<HashMap<String, crate::titles::TitleCacheEntry>>,
 }
 
 pub fn new_state() -> (Arc<AppState>, broadcast::Receiver<Event>) {
@@ -214,6 +217,7 @@ pub fn new_state_with_notifications(
             notification_dedupe: RwLock::new(HashSet::new()),
             next_notification_id: AtomicI64::new(1),
             notification_reminders: Mutex::new(HashMap::new()),
+            title_cache: Mutex::new(HashMap::new()),
         }),
         rx,
     )
@@ -336,6 +340,7 @@ pub async fn open_persistent_state_with_notifications(
         notification_dedupe: RwLock::new(HashSet::new()),
         next_notification_id: AtomicI64::new(1),
         notification_reminders: Mutex::new(HashMap::new()),
+        title_cache: Mutex::new(HashMap::new()),
     });
 
     recover_persisted_state(&state).await;
@@ -565,9 +570,35 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn update_session_title(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<(), String> {
+        match &self.store {
+            Some(store) => store.update_session_title(session_id, title).await,
+            None => Ok(()),
+        }
+    }
+
     pub(crate) async fn save_interaction(&self, interaction: &Interaction) -> Result<(), String> {
         match &self.store {
             Some(store) => store.save_interaction(interaction).await,
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) async fn update_pending_interaction_title(
+        &self,
+        interaction_id: &str,
+        title: &str,
+    ) -> Result<(), String> {
+        match &self.store {
+            Some(store) => {
+                store
+                    .update_pending_interaction_title(interaction_id, title)
+                    .await
+            }
             None => Ok(()),
         }
     }

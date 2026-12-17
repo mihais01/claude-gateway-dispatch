@@ -90,6 +90,22 @@ fn normalize_text(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn normalize_prompt_newlines(value: &str) -> String {
+    value.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Compares the prompt written to the composer with UIA's readback. Rich-text
+/// editors can normalize CRLF/LF, blank lines, or whitespace while preserving
+/// every non-whitespace character; exact match and token-equivalent match are
+/// both accepted so a truncation or corrupted character still fails closed.
+fn prompt_text_matches(expected: &str, actual: &str) -> bool {
+    let expected = normalize_prompt_newlines(expected);
+    let actual = normalize_prompt_newlines(actual);
+    actual == expected
+        || actual.trim_end() == expected.trim_end()
+        || actual.split_whitespace().eq(expected.split_whitespace())
+}
+
 fn folder_matches(folder: Option<&str>, project: &str) -> bool {
     folder.is_some_and(|value| value.trim().eq_ignore_ascii_case(project.trim()))
 }
@@ -1603,27 +1619,57 @@ fn submit_prompt(args: SessionArgs, prompt: &str) -> (Value, i32) {
     if let Err(error) = ui.set_composer_value(&view, prompt) {
         return (json!({"status": "failed", "detail": error}), 1);
     }
-    thread::sleep(Duration::from_millis(180));
-    let readback = match ui.composer_value(&view) {
-        Ok(value) => value,
-        Err(error) => {
+    let mut readback: Option<String> = None;
+    let mut last_read_error: Option<String> = None;
+    for attempt in 0..12 {
+        if attempt == 0 {
+            thread::sleep(Duration::from_millis(120));
+        } else {
+            thread::sleep(Duration::from_millis(75));
+        }
+        match ui.composer_value(&view) {
+            Ok(value) => {
+                last_read_error = None;
+                let matched = prompt_text_matches(prompt, &value);
+                readback = Some(value);
+                if matched {
+                    break;
+                }
+            }
+            Err(error) => {
+                last_read_error = Some(error);
+            }
+        }
+    }
+    let readback = match readback {
+        Some(value) => value,
+        None => {
             let _ = ui.set_composer_value(&view, "");
             return (
                 json!({
                     "status": "failed",
-                    "detail": format!("prompt text verification failed: {error}"),
+                    "detail": format!(
+                        "prompt text verification failed: {}",
+                        last_read_error.unwrap_or_else(|| "composer readback failed".to_string())
+                    ),
                 }),
                 1,
             );
         }
     };
-    if readback != prompt && readback.trim_end() != prompt.trim_end() {
+    if !prompt_text_matches(prompt, &readback) {
         // Restore the empty composer since we know it was empty before.
         let _ = ui.set_composer_value(&view, "");
+        let expected_chars = prompt.chars().count();
+        let readback_chars = readback.chars().count();
+        let expected_lines = prompt.matches('\n').count() + 1;
+        let readback_lines = readback.matches('\n').count() + 1;
         return (
             json!({
                 "status": "failed",
-                "detail": "prompt text verification failed after setting composer value",
+                "detail": format!(
+                    "prompt text verification failed after setting composer value (expected {expected_chars} chars/{expected_lines} lines, readback {readback_chars} chars/{readback_lines} lines)",
+                ),
             }),
             1,
         );
@@ -1656,7 +1702,7 @@ fn submit_prompt(args: SessionArgs, prompt: &str) -> (Value, i32) {
             return (json!({"status": "failed", "detail": error}), 1);
         }
     };
-    if current != prompt && current.trim_end() != prompt.trim_end() {
+    if !prompt_text_matches(prompt, &current) {
         let _ = ui.set_composer_value(&fresh, "");
         return (
             json!({
@@ -2075,6 +2121,27 @@ mod tests {
         assert!(parse_session_args(&["--select".to_string()]).is_err());
         assert!(parse_session_args(&["--project".to_string()]).is_err());
         assert!(parse_session_args(&["--bogus".to_string()]).is_err());
+    }
+
+    #[test]
+    fn prompt_text_matches_tolerates_composer_whitespace_normalization() {
+        let prompt = "Please inspect the attached file(s).\n\nAttached files (local workstation paths):\n- photo.png (image/png, 12 bytes): C:\\work\\data\\uploads\\id-1\n";
+        let crlf = prompt.replace('\n', "\r\n");
+        assert!(prompt_text_matches(prompt, prompt));
+        assert!(prompt_text_matches(prompt, &crlf));
+        assert!(prompt_text_matches(prompt, &prompt.replace('\n', "\r")));
+        assert!(prompt_text_matches(prompt, &prompt.replace("\n\n", "\n")));
+        assert!(prompt_text_matches(
+            prompt,
+            &prompt.split_whitespace().collect::<Vec<_>>().join(" ")
+        ));
+        assert!(prompt_text_matches(prompt, &format!("{prompt}  \r\n")));
+        assert!(!prompt_text_matches(prompt, ""));
+        assert!(!prompt_text_matches(
+            prompt,
+            &crlf.replace("photo.png", "other.png")
+        ));
+        assert!(!prompt_text_matches(prompt, &prompt[..prompt.len() - 5]));
     }
 
     #[test]

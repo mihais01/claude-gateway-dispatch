@@ -21,6 +21,7 @@ tags:
   - name: Health
   - name: Auth
   - name: Sessions
+  - name: Attachments
   - name: Prompts
   - name: Interactions
   - name: Events
@@ -221,6 +222,156 @@ paths:
                 properties:
                   session:
                     $ref: "#/components/schemas/Session"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/sessions/{id}/conversation:
+    get:
+      tags: [Sessions]
+      summary: Read a page of the session conversation transcript
+      description: Read-only, bounded transcript view. Use before_cursor to load older items and after_cursor to poll for new items.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: before
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Conversation page ordered oldest to newest
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConversationPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Conversation cursor is stale because the transcript changed; reload the latest page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/sessions/{id}/attachments:
+    post:
+      tags: [Attachments]
+      summary: Upload an attachment for a session prompt
+      description: Raw binary upload; filename is passed as a query parameter. Max 25 MiB; at most 5 attachments per prompt.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+        - name: filename
+          in: query
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "201":
+          description: Attachment stored
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [attachment]
+                properties:
+                  attachment:
+                    $ref: "#/components/schemas/AttachmentInfo"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Session is closed or unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: Attachment exceeds the 25 MiB limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/sessions/{id}/attachments/{attachment_id}:
+    get:
+      tags: [Attachments]
+      summary: Download an uploaded attachment
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+        - name: attachment_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Attachment bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/sessions/{id}/media/{media_id}:
+    get:
+      tags: [Sessions]
+      summary: Download transcript-embedded media or document content
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+        - name: media_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Media bytes (inline only for safe raster images; other types are served as attachments)
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -889,6 +1040,125 @@ components:
         expires_at:
           type: integer
           format: int64
+    AttachmentInfo:
+      type: object
+      required: [id, session_id, filename, media_type, size_bytes, sha256, created_at, expires_at]
+      properties:
+        id:
+          type: string
+        session_id:
+          type: string
+        filename:
+          type: string
+        media_type:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+        created_at:
+          type: integer
+          format: int64
+        expires_at:
+          type: integer
+          format: int64
+    MediaRef:
+      type: object
+      required: [id]
+      properties:
+        id:
+          type: string
+        media_type:
+          type: string
+          nullable: true
+        name:
+          type: string
+          nullable: true
+        byte_size:
+          type: integer
+          format: int64
+          nullable: true
+    ConversationBlock:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [text, thinking, image, document, tool_use]
+        text:
+          type: string
+        truncated:
+          type: boolean
+        media_type:
+          type: string
+          nullable: true
+        media_id:
+          type: string
+          nullable: true
+        byte_size:
+          type: integer
+          format: int64
+          nullable: true
+        id:
+          type: string
+        name:
+          type: string
+        input:
+          type: object
+          additionalProperties: true
+    ConversationItem:
+      type: object
+      required: [kind, id, ts_ms]
+      properties:
+        kind:
+          type: string
+          enum: [user_message, assistant_message, tool_result]
+        id:
+          type: string
+        ts_ms:
+          type: integer
+          format: int64
+        message_id:
+          type: string
+        blocks:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConversationBlock"
+        tool_use_id:
+          type: string
+        content:
+          type: string
+        is_error:
+          type: boolean
+        truncated:
+          type: boolean
+        image_count:
+          type: integer
+        media:
+          type: array
+          items:
+            $ref: "#/components/schemas/MediaRef"
+    ConversationPage:
+      type: object
+      required: [session_id, available, items, has_more, before_cursor, after_cursor]
+      properties:
+        session_id:
+          type: string
+        available:
+          type: boolean
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConversationItem"
+        has_more:
+          type: boolean
+        before_cursor:
+          type: string
+          nullable: true
+        after_cursor:
+          type: string
+          nullable: true
     Session:
       type: object
       required:
@@ -908,8 +1178,10 @@ components:
           type: string
         title:
           type: string
+          description: Claude Desktop session name from custom-title transcript metadata, falling back to project name or first-prompt preview.
         project:
           type: string
+          description: Project folder label derived from the session working directory.
         cwd:
           type: string
         state:
@@ -1075,6 +1347,11 @@ components:
         detail:
           type: string
           nullable: true
+        attachments:
+          type: array
+          items:
+            $ref: "#/components/schemas/AttachmentInfo"
+          description: Uploaded files referenced by the prompt; non-empty prompts include a path manifest appended by the backend.
     SubmitPromptRequest:
       type: object
       required: [prompt]
@@ -1082,9 +1359,15 @@ components:
         prompt:
           type: string
           maxLength: 100000
+          description: Prompt text; may be empty when attachment_ids is non-empty (a default instruction is used).
         client_request_id:
           type: string
           maxLength: 128
+        attachment_ids:
+          type: array
+          maxItems: 5
+          items:
+            type: string
     SubmitPromptResponse:
       type: object
       required: [prompt, deduplicated]

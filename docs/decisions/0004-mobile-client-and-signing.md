@@ -24,5 +24,5 @@ The Android app must pair with one or more workstations over a private network, 
 ## Consequences
 
 - Models mirror `docs/openapi.yaml` by hand rather than generated code; the backend OpenAPI contract test guards server shape and Dart parsing tests guard client expectations. Code generation can be revisited if the API grows.
-- Full transcript view awaits a backend messages/transcript endpoint; the session screen currently shows latest exchange, prompt delivery history, and live events.
+- Full transcript history is now provided by the bounded read-only `GET /api/v1/sessions/{id}/conversation` endpoint; the session screen renders a Desktop-like conversation timeline with inline prompt delivery state, while live events remain the refresh wake-up mechanism (not shown as raw activity).
 - APK updates are tied to the local signing key; losing it requires uninstall/reinstall (data loss).

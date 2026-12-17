@@ -1,6 +1,7 @@
 //! Read APIs, SSE/WebSocket streaming, and health.
 
 use crate::auth::AuthDevice;
+use crate::conversation::{read_conversation_page, ConversationError};
 use crate::interactions::pending_interactions;
 use crate::model::*;
 use crate::state::*;
@@ -79,6 +80,87 @@ pub(crate) async fn get_session(
             Json(json!({ "error": "session_not_found", "message": "session not found" })),
         )
             .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ConversationQuery {
+    pub limit: Option<u32>,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+pub(crate) async fn get_conversation(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<ConversationQuery>,
+) -> Response {
+    if query.before.is_some() && query.after.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_request",
+                "message": "before and after are mutually exclusive",
+            })),
+        )
+            .into_response();
+    }
+    let transcript_path = {
+        let inner = state.inner.read().await;
+        match inner.sessions.get(&id) {
+            Some(session) => session.transcript_path.clone(),
+            None => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "session_not_found", "message": "session not found" })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 100) as usize;
+    let before = query.before;
+    let after = query.after;
+    let session_id = id.clone();
+    match tokio::task::spawn_blocking(move || {
+        read_conversation_page(
+            &session_id,
+            &transcript_path,
+            limit,
+            before.as_deref(),
+            after.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(page)) => Json(page).into_response(),
+        Ok(Err(ConversationError::InvalidCursor)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_cursor",
+                "message": "invalid conversation cursor",
+            })),
+        )
+            .into_response(),
+        Ok(Err(ConversationError::StaleCursor)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "cursor_stale",
+                "message": "conversation cursor is stale; reload the latest page",
+            })),
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::error!(error = %error, session_id = %id, "conversation reader task failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "internal_error",
+                    "message": "conversation reader failed",
+                })),
+            )
+                .into_response()
+        }
     }
 }
 

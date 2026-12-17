@@ -28,6 +28,11 @@ Errors are JSON objects: `{ "error": "machine_code", "message": "human readable"
 
 - `GET /api/v1/sessions` -> `{ sessions: [Session], cursor }`.
 - `GET /api/v1/sessions/{id}` -> `{ session }`.
+- `GET /api/v1/sessions/{id}/conversation?limit=1..100&before=<cursor>|after=<cursor>` -> `ConversationPage { session_id, available, items, has_more, before_cursor, after_cursor }`. Read-only bounded transcript reader for the Desktop-like conversation view; `before` and `after` are mutually exclusive (default/max 50/100 items). Items are `user_message` / `assistant_message` (text, thinking, image, document, and tool_use blocks) / `tool_result` (linked by `tool_use_id`); thinking text is included (bounded, signatures never emitted). Embedded transcript images and text/PDF document content are returned as normalized `image`/`document` blocks or tool-result `media` refs with opaque `media_id` values; raw base64/text payloads are never included in the page. Non-conversation and sidechain/foreign-session rows are omitted; text/tool payloads are bounded with `truncated` flags. PDF attachment rows with only an external `filePath` and no embedded base64 are metadata-only (`media_id: null`). Unknown session -> `404`; missing/invalid/non-regular transcript -> `200` with `available:false`; malformed cursor -> `400 invalid_cursor`; rotated/truncated transcript -> `409 cursor_stale`. Transcript paths are never exposed. The mobile conversation view bundles a turn's thinking blocks, sequenced tool calls, shell/script inputs and outputs into one expandable activity card by default (setting persisted locally; can be disabled to show thinking cards and tool cards separately), and renders transcript/prompt images inline plus document tiles.
+- `GET /api/v1/sessions/{id}/media/{media_id}` -> raw bytes for an embedded transcript image or text/PDF document content referenced by a conversation block or tool-result media ref. The opaque id binds transcript line range, line hash, field path, and session id; tampered, stale, sidechain, foreign-session, or oversized (>10 MiB decoded) ids return `404 media_not_found`. Only sniffed PNG/JPEG/GIF/WebP raster images are served inline as `image/*`; all other types are served as `application/octet-stream` with `Content-Disposition: attachment`. Responses include `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cache-Control: private, no-store`, a sanitized `Content-Disposition`, and `X-Attachment-Name`.
+- `POST /api/v1/sessions/{id}/attachments?filename=<name>` -> `201 { "attachment": AttachmentInfo }`. Raw binary request body of any content type (PNG/JPEG/GIF/WebP/PDF/text sniffed; other binary stored as `application/octet-stream`), max 25 MiB, filename reduced to a sanitized basename (control/bidi stripped, 120 chars). Requires paired auth on the remote listener and a tracked, non-closed session: unknown session -> `404 session_not_found`; closed/disconnected -> `409 session_closed`; empty -> `400 invalid_attachment`; oversized -> `413 attachment_too_large`. Stored under `<data_dir>/uploads` with sidecar metadata and a 7-day TTL (expired files cleaned up periodically).
+- `GET /api/v1/sessions/{id}/attachments/{attachment_id}` -> stored attachment bytes, session-scoped. Safe raster images are inline `image/*`; all other media types are `application/octet-stream` attachments. Same `nosniff`, CSP sandbox, `no-store`, sanitized disposition, and `X-Attachment-Name` headers as media. Wrong session, expired, tampered sidecar, or missing -> `404 attachment_not_found`.
+- `Session.title` mirrors the Claude Desktop session name: the backend resolves `<transcript_parent>/<session-id>/custom-title.json` (`customTitle`), then the last `custom-title` row matching `sessionId` in the transcript tail (bounded read), and uses the project name / first-prompt preview only when metadata is unavailable. Titles are whitespace-collapsed, control/bidi-stripped, and capped at 500 characters. Resolution requires a local absolute transcript path (UNC/device/relative paths are rejected), ignores symlink/reparse metadata or transcript targets, uses an mtime/size cache, and refreshes on hook ingest plus a non-bursting 3-second background sync. Changes persist via targeted updates, emit `SessionTitleUpdated` (summary `Session name updated`), and update/persist pending interaction `session_title` snapshots.
 - `GET /api/v1/interactions?status=all|pending|resolved` -> newest 100 interactions.
 - `GET /api/v1/interactions/{id}`.
 - `GET /api/v1/audit?limit=1..500` -> newest audit entries.
@@ -65,11 +70,11 @@ The server sends `{"type":"ping"}` every 15 seconds and replies `{"type":"pong"}
 
 Hook path (local only): `POST /api/v1/hooks/ingest?wait=1` blocks until the interaction is resolved, expires, or the session advances/stops/ends. Interactive hooks:
 
-- `PermissionRequest` -> interaction kind `permission`.
+- `PermissionRequest` -> interaction kind `permission`. `PermissionRequest` hooks for `AskUserQuestion` or `ExitPlanMode` are ignored with `204` because those tools are handled by the exact `PreToolUse` path; this avoids duplicate raw-JSON permission interactions.
 - `PreToolUse` with `tool_name` `AskUserQuestion` (valid `questions` array) -> interaction kind `question`, session state `WAITING_FOR_USER_INPUT`.
 - `PreToolUse` with `tool_name` `ExitPlanMode` -> interaction kind `plan`, session state `WAITING_FOR_PLAN_APPROVAL`.
 
-If resolved, the response body is the exact hook JSON for that event; if expired/cancelled, the response is `204` with no body so Claude Code falls back to its local flow. Duplicate hook payloads carrying `prompt_id`/`tool_use_id` return `{"ok":true,"duplicate":true,"seq":...}` without reapplying state. Hook field validation rejects oversized or control-character `session_id` (>128), `hook_event_name` (>64), `cwd`/`transcript_path` (>4096), and non-identifier `tool_name` (>128 or chars outside `[A-Za-z0-9_.:-]`) with `400`.
+If resolved, the response body is the exact hook JSON for that event; if expired/cancelled, the response is `204` with no body so Claude Code falls back to its local flow. Duplicate hook payloads carrying `prompt_id`/`tool_use_id` return `{"ok":true,"duplicate":true,"seq":...}` without reapplying state. Hook field validation rejects oversized or control-character `session_id` (>128), `hook_event_name` (>64), `cwd`/`transcript_path` (>4096), non-local-absolute `transcript_path` (for example UNC, device, or relative paths), and non-identifier `tool_name` (>128 or chars outside `[A-Za-z0-9_.:-]`) with `400`.
 
 Remote decision: `POST /api/v1/interactions/{id}/respond`
 
@@ -91,10 +96,16 @@ Remote decision: `POST /api/v1/interactions/{id}/respond`
 `POST /api/v1/sessions/{id}/prompts`
 
 ```json
-{"prompt": "Run the tests", "client_request_id": "optional-idempotency-key"}
+{"prompt": "Run the tests", "client_request_id": "optional-idempotency-key", "attachment_ids": ["optional-attachment-id"]}
 ```
 
-- Validates non-empty prompt <= 100,000 characters and a non-closed tracked session.
+- Validates non-empty prompt <= 100,000 characters and a non-closed tracked session. When `attachment_ids` is non-empty, an empty/whitespace prompt is accepted and defaults to `Please inspect the attached file(s).`; at most 5 attachment ids per prompt (repeated ids collapse after the 5-id cap). Each id must belong to the same session and be unexpired (`404 attachment_not_found` otherwise; more than 5 -> `400 invalid_attachment`).
+- Attachments are delivered by appending a manifest to the final prompt text sent to Claude Desktop:
+  ```text
+  Attached files (local workstation paths):
+  - report.txt (text/plain; charset=utf-8, 16 bytes): C:\path\to\data\uploads\<attachment-id>
+  ```
+  The final text (including the manifest) is stored in `PromptRecord.prompt`, and `PromptRecord.attachments` lists the `AttachmentInfo` metadata (persisted in SQLite via `prompts.attachments_json`, migration `0003_attachments.sql`). This does not use Desktop attachment UI automation: Claude Code reads the paths with its normal file tools and permission rules. Uploads are stored plaintext and expire after 7 days.
 - Same session + `client_request_id` returns the existing record with `200` and `deduplicated: true`; it never resubmits.
 - New submission returns `202`; delivery runs asynchronously and reports states:
   `QUEUED -> SENDING -> SUBMITTED -> CONFIRMED`, plus `FAILED` and `DELIVERY_UNCERTAIN`.

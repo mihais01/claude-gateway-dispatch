@@ -6,9 +6,11 @@
 //! State is in memory for this step; persistence arrives in Step 4.
 
 mod api;
+mod attachments;
 mod auth;
 mod automation;
 mod config;
+mod conversation;
 mod hooks;
 mod interactions;
 mod model;
@@ -16,15 +18,18 @@ mod notifications;
 mod prompts;
 mod state;
 mod store;
+mod titles;
 
+pub use attachments::cleanup_expired_attachments;
 pub use auth::AuthDevice;
 pub use automation::CommandPromptSubmitter;
 pub use config::{default_dirs, load_config, resolve_config, EffectiveConfig, FileConfig};
 pub use interactions::expire_interactions;
 pub use model::{
-    AuditEntry, Event, Interaction, InteractionStatus, NotificationDeliveryStatus,
-    NotificationPriority, NotificationRecord, NotificationSettings, PendingInteraction,
-    PromptRecord, PromptStatus, PublicDevice, Session, SessionNotificationPrefs, SessionState,
+    AttachmentInfo, AuditEntry, ConversationBlock, ConversationItem, ConversationPage, Event,
+    Interaction, InteractionStatus, MediaRef, NotificationDeliveryStatus, NotificationPriority,
+    NotificationRecord, NotificationSettings, PendingInteraction, PromptRecord, PromptStatus,
+    PublicDevice, Session, SessionNotificationPrefs, SessionState,
 };
 pub use notifications::{
     build_notification_provider, NoopNotificationProvider, NotificationMessage,
@@ -38,14 +43,16 @@ pub use state::{
     open_persistent_state_with_notifications, AppState, Config, DeviceRecord, InteractionDecision,
     PairingChallenge,
 };
+pub use titles::refresh_session_titles;
 
 use api::{
-    auth_status, create_pairing_challenge, dashboard, get_interaction, get_prompt, get_session,
-    health, ingest_hook, list_audit, list_devices, list_session_prompts, list_sessions,
-    pair_complete, respond_interaction, revoke_device, sse_events, submit_prompt, ws_events,
+    auth_status, create_pairing_challenge, dashboard, get_conversation, get_interaction,
+    get_prompt, get_session, health, ingest_hook, list_audit, list_devices, list_session_prompts,
+    list_sessions, pair_complete, respond_interaction, revoke_device, sse_events, submit_prompt,
+    ws_events,
 };
 use axum::{
-    extract::Extension,
+    extract::{DefaultBodyLimit, Extension},
     middleware,
     routing::{delete, get, post, put},
     Router,
@@ -65,6 +72,21 @@ pub fn build_local_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/auth/status", get(auth_status))
         .route("/api/v1/sessions", get(list_sessions))
         .route("/api/v1/sessions/{id}", get(get_session))
+        .route("/api/v1/sessions/{id}/conversation", get(get_conversation))
+        .route(
+            "/api/v1/sessions/{id}/attachments",
+            post(attachments::upload_attachment).layer(DefaultBodyLimit::max(
+                attachments::MAX_UPLOAD_BYTES + 64 * 1024,
+            )),
+        )
+        .route(
+            "/api/v1/sessions/{id}/attachments/{attachment_id}",
+            get(attachments::get_attachment),
+        )
+        .route(
+            "/api/v1/sessions/{id}/media/{media_id}",
+            get(conversation::get_conversation_media),
+        )
         .route(
             "/api/v1/sessions/{id}/prompts",
             get(list_session_prompts).post(submit_prompt),
@@ -105,6 +127,21 @@ pub fn build_remote_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/auth/status", get(auth_status))
         .route("/api/v1/sessions", get(list_sessions))
         .route("/api/v1/sessions/{id}", get(get_session))
+        .route("/api/v1/sessions/{id}/conversation", get(get_conversation))
+        .route(
+            "/api/v1/sessions/{id}/attachments",
+            post(attachments::upload_attachment).layer(DefaultBodyLimit::max(
+                attachments::MAX_UPLOAD_BYTES + 64 * 1024,
+            )),
+        )
+        .route(
+            "/api/v1/sessions/{id}/attachments/{attachment_id}",
+            get(attachments::get_attachment),
+        )
+        .route(
+            "/api/v1/sessions/{id}/media/{media_id}",
+            get(conversation::get_conversation_media),
+        )
         .route(
             "/api/v1/sessions/{id}/prompts",
             get(list_session_prompts).post(submit_prompt),

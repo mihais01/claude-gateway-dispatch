@@ -83,9 +83,14 @@
   @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   section.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 14px; min-width: 0; }
   section.panel + section.panel { margin-top: 16px; }
-  .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+  .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
   .panel-head h2 { margin: 0; font-size: 14px; font-weight: 650; letter-spacing: 0.01em; }
   .panel-head span { color: var(--muted); font-size: 12px; }
+  .panel-head .search-input {
+    flex: 1; min-width: 140px; max-width: 260px; margin-left: auto; align-self: center;
+    padding: 6px 9px; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--bg); color: var(--text); font: inherit; font-size: 12.5px;
+  }
   .empty { color: var(--muted); font-size: 13px; text-align: center; padding: 22px 12px; border: 1px dashed var(--border); border-radius: 10px; }
   .btn {
     border: 1px solid var(--border); background: var(--surface); color: var(--text); padding: 7px 12px; border-radius: 9px;
@@ -235,7 +240,7 @@
 
   <div class="grid" style="margin-top:16px">
     <section class="panel">
-      <div class="panel-head"><h2>Sessions</h2><span id="sessions-count"></span></div>
+      <div class="panel-head"><h2>Sessions</h2><input id="session-search" class="search-input" type="search" placeholder="Search sessions" autocomplete="off"><span id="sessions-count"></span></div>
       <div id="sessions"></div>
     </section>
     <section class="panel">
@@ -266,7 +271,8 @@
     es: null,
     refreshTimer: null,
     promptTimers: {},
-    expiryRefreshPending: false
+    expiryRefreshPending: false,
+    sessionSearch: ""
   };
   const $ = (id) => document.getElementById(id);
   const esc = (value) => String(value == null ? "" : value)
@@ -508,7 +514,14 @@
 
   function renderSessions() {
     updateStats();
-    $("sessions-count").textContent = state.sessions.length + " tracked";
+    const query = state.sessionSearch.trim().toLowerCase();
+    const visible = query
+      ? state.sessions.filter((s) => [s.title, s.project, s.cwd, s.id]
+          .some((value) => String(value || "").toLowerCase().includes(query)))
+      : state.sessions;
+    $("sessions-count").textContent = query
+      ? visible.length + " of " + state.sessions.length + " tracked"
+      : state.sessions.length + " tracked";
     const el = $("sessions");
     const active = document.activeElement;
     const focusSid = active && active.dataset ? active.dataset.draftFor : null;
@@ -520,7 +533,11 @@
       el.innerHTML = '<div class="empty">No sessions yet. Start a Claude Code session with hooks active.</div>';
       return;
     }
-    el.innerHTML = state.sessions.map((s) => {
+    if (!visible.length) {
+      el.innerHTML = '<div class="empty">No sessions match your search.</div>';
+      return;
+    }
+    el.innerHTML = visible.map((s) => {
       let draft = state.drafts[s.id];
       if (draft == null) {
         try { draft = localStorage.getItem("crc_draft_" + s.id) || ""; } catch (_) { draft = ""; }
@@ -727,6 +744,10 @@
 
   $("pair-code").addEventListener("keydown", (e) => { if (e.key === "Enter") submitPairing(); });
   $("pair-name").addEventListener("keydown", (e) => { if (e.key === "Enter") submitPairing(); });
+  $("session-search").addEventListener("input", (event) => {
+    state.sessionSearch = event.target.value;
+    renderSessions();
+  });
 
   // ----- SSE -----
   function setConn(kind, text) {

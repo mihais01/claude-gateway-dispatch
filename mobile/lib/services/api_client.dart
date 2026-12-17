@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -230,6 +231,136 @@ class ApiClient {
     return Session.fromJson(_mapOf(data['session']));
   }
 
+  Future<ConversationPage> getConversation(
+    String sessionId, {
+    int limit = 50,
+    String? before,
+    String? after,
+  }) async {
+    final query = <String, String>{
+      'limit': limit.clamp(1, 100).toString(),
+    };
+    if (before != null) query['before'] = before;
+    if (after != null) query['after'] = after;
+    final data = _mapOf(await _json(
+      'GET',
+      '/api/v1/sessions/${Uri.encodeComponent(sessionId)}/conversation',
+      query: query,
+    ));
+    return ConversationPage.fromJson(data);
+  }
+
+  Future<http.Response> _sendRaw(
+    String method,
+    String path, {
+    Uint8List? bodyBytes,
+    Map<String, String>? headers,
+    Map<String, String>? query,
+    Duration? timeout,
+    bool allowUnauthorized = false,
+  }) async {
+    if (_closed) {
+      throw const ApiException(null, 'closed', 'API client is closed');
+    }
+    final request = http.Request(method, _uri(path, query));
+    request.headers['accept'] = '*/*';
+    if (token != null && token!.isNotEmpty) {
+      request.headers['authorization'] = 'Bearer $token';
+    }
+    if (headers != null) request.headers.addAll(headers);
+    if (bodyBytes != null) request.bodyBytes = bodyBytes;
+    final effectiveTimeout = timeout ?? _timeout;
+    http.Response response;
+    try {
+      final streamed = await _http.send(request).timeout(effectiveTimeout);
+      response = await http.Response.fromStream(streamed).timeout(effectiveTimeout);
+    } on TimeoutException {
+      throw const ApiException(null, 'timeout', 'Request timed out');
+    } on SocketException {
+      throw const ApiException(null, 'network', 'Cannot reach the workstation');
+    } on HttpException {
+      throw const ApiException(null, 'network', 'Connection failed');
+    } on http.ClientException {
+      throw const ApiException(null, 'network', 'Cannot reach the workstation');
+    } catch (_) {
+      throw const ApiException(null, 'network', 'Cannot reach the workstation');
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      Map<String, dynamic> errorMap = const {};
+      try {
+        errorMap = _mapOf(jsonDecode(response.body));
+      } catch (_) {}
+      final code = _stringOf(errorMap['error']).isEmpty
+          ? 'http_${response.statusCode}'
+          : _stringOf(errorMap['error']);
+      final message = _stringOf(errorMap['message']).isEmpty
+          ? 'Request failed (${response.statusCode})'
+          : _stringOf(errorMap['message']);
+      if (response.statusCode == 401 && !allowUnauthorized) {
+        throw ApiException(401, code, message);
+      }
+      throw ApiException(response.statusCode, code, message);
+    }
+    return response;
+  }
+
+  Future<Uint8List> _bytes(
+    String method,
+    String path, {
+    Uint8List? bodyBytes,
+    Map<String, String>? headers,
+    Map<String, String>? query,
+    Duration? timeout,
+    int maxBytes = 26 * 1024 * 1024,
+  }) async {
+    final response = await _sendRaw(
+      method,
+      path,
+      bodyBytes: bodyBytes,
+      headers: headers,
+      query: query,
+      timeout: timeout,
+    );
+    if (response.bodyBytes.length > maxBytes) {
+      throw const ApiException(null, 'response_too_large', 'Response is too large');
+    }
+    return response.bodyBytes;
+  }
+
+  Future<AttachmentInfo> uploadAttachment(
+    String sessionId, {
+    required String filename,
+    required String mediaType,
+    required Uint8List bytes,
+  }) async {
+    final response = await _sendRaw(
+      'POST',
+      '/api/v1/sessions/${Uri.encodeComponent(sessionId)}/attachments',
+      query: {'filename': filename},
+      headers: {'content-type': mediaType},
+      bodyBytes: bytes,
+      timeout: const Duration(seconds: 60),
+    );
+    final data = _mapOf(jsonDecode(response.body));
+    return AttachmentInfo.fromJson(_mapOf(data['attachment']));
+  }
+
+  Future<Uint8List> getAttachmentBytes(String sessionId, String attachmentId) {
+    return _bytes(
+      'GET',
+      '/api/v1/sessions/${Uri.encodeComponent(sessionId)}/attachments/${Uri.encodeComponent(attachmentId)}',
+      timeout: const Duration(seconds: 60),
+    );
+  }
+
+  Future<Uint8List> getMediaBytes(String sessionId, String mediaId) {
+    return _bytes(
+      'GET',
+      '/api/v1/sessions/${Uri.encodeComponent(sessionId)}/media/${Uri.encodeComponent(mediaId)}',
+      timeout: const Duration(seconds: 60),
+    );
+  }
+
   Future<List<Interaction>> getInteractions({String status = 'all'}) async {
     final data = _mapOf(await _json('GET', '/api/v1/interactions', query: {'status': status}));
     return _listOf(data['interactions'])
@@ -289,11 +420,17 @@ class ApiClient {
     required String sessionId,
     required String prompt,
     required String clientRequestId,
+    List<String> attachmentIds = const [],
   }) async {
+    final body = <String, dynamic>{
+      'prompt': prompt,
+      'client_request_id': clientRequestId,
+    };
+    if (attachmentIds.isNotEmpty) body['attachment_ids'] = attachmentIds;
     final data = _mapOf(await _json(
       'POST',
       '/api/v1/sessions/${Uri.encodeComponent(sessionId)}/prompts',
-      body: {'prompt': prompt, 'client_request_id': clientRequestId},
+      body: body,
     ));
     return SubmitPromptResult(
       prompt: PromptRecord.fromJson(_mapOf(data['prompt'])),

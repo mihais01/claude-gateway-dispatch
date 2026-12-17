@@ -440,6 +440,18 @@ class _SettingsTabState extends State<SettingsTab> {
               ),
             ),
           ),
+          const SectionHeader('Conversation'),
+          Card(
+            child: SwitchListTile(
+              key: const Key('settings-group-activity'),
+              title: const Text('Bundle thinking & tool steps'),
+              subtitle: const Text(
+                'Group thinking, tool calls, shell scripts and outputs into one expandable card per turn',
+              ),
+              value: controller.groupConversationActivity,
+              onChanged: (value) => controller.setGroupConversationActivity(value),
+            ),
+          ),
           const SectionHeader('Notifications'),
           Card(
             child: Column(

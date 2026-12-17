@@ -168,6 +168,13 @@ class Session {
   }
 
   String get shortId => id.length >= 8 ? id.substring(0, 8) : id;
+
+  /// Claude Desktop session name, falling back to the project or session id.
+  String get displayName {
+    if (title.trim().isNotEmpty) return title;
+    if (project.trim().isNotEmpty) return project;
+    return id;
+  }
 }
 
 class EventRecord {
@@ -197,6 +204,251 @@ class EventRecord {
       kind: _stringOf(json['kind']),
       summary: _stringOf(json['summary']),
       detail: _mapOf(json['detail']),
+    );
+  }
+}
+
+class AttachmentInfo {
+  const AttachmentInfo({
+    required this.id,
+    required this.sessionId,
+    required this.filename,
+    required this.mediaType,
+    required this.sizeBytes,
+    required this.sha256,
+    required this.createdAt,
+    required this.expiresAt,
+  });
+
+  final String id;
+  final String sessionId;
+  final String filename;
+  final String mediaType;
+  final int sizeBytes;
+  final String sha256;
+  final DateTime createdAt;
+  final DateTime expiresAt;
+
+  factory AttachmentInfo.fromJson(Map<String, dynamic> json) {
+    return AttachmentInfo(
+      id: _stringOf(json['id']),
+      sessionId: _stringOf(json['session_id']),
+      filename: _stringOf(json['filename']),
+      mediaType: _stringOf(json['media_type']),
+      sizeBytes: _intOf(json['size_bytes']),
+      sha256: _stringOf(json['sha256']),
+      createdAt: _timeOf(json['created_at']),
+      expiresAt: _timeOf(json['expires_at']),
+    );
+  }
+}
+
+class MediaRef {
+  const MediaRef({
+    required this.id,
+    this.mediaType,
+    this.name,
+    this.byteSize,
+  });
+
+  final String id;
+  final String? mediaType;
+  final String? name;
+  final int? byteSize;
+
+  factory MediaRef.fromJson(Map<String, dynamic> json) {
+    return MediaRef(
+      id: _stringOf(json['id']),
+      mediaType: json['media_type'] as String?,
+      name: json['name'] as String?,
+      byteSize: json['byte_size'] == null ? null : _intOf(json['byte_size']),
+    );
+  }
+}
+
+class ConversationBlock {
+  const ConversationBlock({
+    required this.type,
+    this.text = '',
+    this.truncated = false,
+    this.mediaType,
+    this.mediaId,
+    this.byteSize,
+    this.id = '',
+    this.name = '',
+    this.input,
+  });
+
+  final String type;
+  final String text;
+  final bool truncated;
+  final String? mediaType;
+  final String? mediaId;
+  final int? byteSize;
+  final String id;
+  final String name;
+  final Object? input;
+
+  factory ConversationBlock.fromJson(Map<String, dynamic> json) {
+    return ConversationBlock(
+      type: _stringOf(json['type']),
+      text: _stringOf(json['text']),
+      truncated: json['truncated'] == true,
+      mediaType: json['media_type'] as String?,
+      mediaId: json['media_id'] as String?,
+      byteSize: json['byte_size'] == null ? null : _intOf(json['byte_size']),
+      id: _stringOf(json['id']),
+      name: _stringOf(json['name']),
+      input: json['input'],
+    );
+  }
+}
+
+class ConversationItem {
+  const ConversationItem({
+    required this.kind,
+    required this.id,
+    required this.tsMs,
+    this.messageId,
+    this.blocks = const [],
+    this.toolUseId,
+    this.content = '',
+    this.isError = false,
+    this.truncated = false,
+    this.imageCount = 0,
+    this.media = const [],
+  });
+
+  final String kind;
+  final String id;
+  final int tsMs;
+  final String? messageId;
+  final List<ConversationBlock> blocks;
+  final String? toolUseId;
+  final String content;
+  final bool isError;
+  final bool truncated;
+  final int imageCount;
+  final List<MediaRef> media;
+
+  bool get isUserMessage => kind == 'user_message';
+  bool get isAssistantMessage => kind == 'assistant_message';
+  bool get isToolResult => kind == 'tool_result';
+
+  DateTime get timestamp => DateTime.fromMillisecondsSinceEpoch(tsMs);
+
+  String get plainText => blocks
+      .where((block) => block.type == 'text' && block.text.isNotEmpty)
+      .map((block) => block.text)
+      .join('\n');
+
+  factory ConversationItem.fromJson(Map<String, dynamic> json) {
+    return ConversationItem(
+      kind: _stringOf(json['kind']),
+      id: _stringOf(json['id']),
+      tsMs: _intOf(json['ts_ms']),
+      messageId: json['message_id'] as String?,
+      blocks: _listOf(json['blocks'])
+          .whereType<Map>()
+          .map((item) => ConversationBlock.fromJson(_mapOf(item)!))
+          .toList(growable: false),
+      toolUseId: json['tool_use_id'] as String?,
+      content: _stringOf(json['content']),
+      isError: json['is_error'] == true,
+      truncated: json['truncated'] == true,
+      imageCount: _intOf(json['image_count']),
+      media: _listOf(json['media'])
+          .whereType<Map>()
+          .map((item) => MediaRef.fromJson(_mapOf(item)!))
+          .toList(growable: false),
+    );
+  }
+}
+
+class ConversationPage {
+  const ConversationPage({
+    required this.sessionId,
+    required this.available,
+    required this.items,
+    required this.hasMore,
+    this.beforeCursor,
+    this.afterCursor,
+  });
+
+  final String sessionId;
+  final bool available;
+  final List<ConversationItem> items;
+  final bool hasMore;
+  final String? beforeCursor;
+  final String? afterCursor;
+
+  factory ConversationPage.fromJson(Map<String, dynamic> json) {
+    return ConversationPage(
+      sessionId: _stringOf(json['session_id']),
+      available: json['available'] == true,
+      items: _listOf(json['items'])
+          .whereType<Map>()
+          .map((item) => ConversationItem.fromJson(_mapOf(item)!))
+          .toList(growable: false),
+      hasMore: json['has_more'] == true,
+      beforeCursor: json['before_cursor'] as String?,
+      afterCursor: json['after_cursor'] as String?,
+    );
+  }
+}
+
+const Object _conversationUnset = Object();
+
+class ConversationState {
+  const ConversationState({
+    this.items = const [],
+    this.available = true,
+    this.loaded = false,
+    this.loading = false,
+    this.loadingOlder = false,
+    this.hasMore = false,
+    this.beforeCursor,
+    this.afterCursor,
+    this.error,
+  });
+
+  final List<ConversationItem> items;
+  final bool available;
+  final bool loaded;
+  final bool loading;
+  final bool loadingOlder;
+  final bool hasMore;
+  final String? beforeCursor;
+  final String? afterCursor;
+  final String? error;
+
+  ConversationState copyWith({
+    List<ConversationItem>? items,
+    bool? available,
+    bool? loaded,
+    bool? loading,
+    bool? loadingOlder,
+    bool? hasMore,
+    Object? beforeCursor = _conversationUnset,
+    Object? afterCursor = _conversationUnset,
+    Object? error = _conversationUnset,
+  }) {
+    return ConversationState(
+      items: items ?? this.items,
+      available: available ?? this.available,
+      loaded: loaded ?? this.loaded,
+      loading: loading ?? this.loading,
+      loadingOlder: loadingOlder ?? this.loadingOlder,
+      hasMore: hasMore ?? this.hasMore,
+      beforeCursor: identical(beforeCursor, _conversationUnset)
+          ? this.beforeCursor
+          : beforeCursor as String?,
+      afterCursor: identical(afterCursor, _conversationUnset)
+          ? this.afterCursor
+          : afterCursor as String?,
+      error: identical(error, _conversationUnset)
+          ? this.error
+          : error as String?,
     );
   }
 }
@@ -344,8 +596,42 @@ class Interaction {
 
   bool get isPending => status == InteractionStatus.pending;
 
-  bool get isQuestion =>
-      kind == 'question' || toolName == 'AskUserQuestion';
+  bool get isQuestion => kind == 'question';
+
+  bool get isPlan => kind == 'plan';
+
+  String get displaySummary {
+    if (isQuestion) {
+      final items = questions;
+      if (items.isNotEmpty) {
+        if (items.length == 1) return items.first.question;
+        return '${items.length} questions · ${items.first.question}';
+      }
+    }
+    if (isPlan) {
+      final lines = planText.split('\n');
+      for (final line in lines) {
+        final cleaned = line.replaceFirst(RegExp(r'^#+\s*'), '').trim();
+        if (cleaned.isNotEmpty) return cleaned;
+      }
+      return 'Plan ready for review';
+    }
+    return summary;
+  }
+
+  String get planText {
+    final value = toolInput['plan'];
+    if (value is String && value.trim().isNotEmpty) return value.trim();
+    return summary;
+  }
+
+  String get planFilePath {
+    for (final key in const ['planFilePath', 'plan_file_path', 'path']) {
+      final value = toolInput[key];
+      if (value is String && value.trim().isNotEmpty) return value.trim();
+    }
+    return '';
+  }
 
   String? get command {
     final value = toolInput['command'];
@@ -421,6 +707,7 @@ class PromptRecord {
     required this.claudePromptId,
     required this.error,
     required this.detail,
+    this.attachments = const [],
   });
 
   final String id;
@@ -435,6 +722,7 @@ class PromptRecord {
   final String? claudePromptId;
   final String? error;
   final String? detail;
+  final List<AttachmentInfo> attachments;
 
   factory PromptRecord.fromJson(Map<String, dynamic> json) {
     final submittedAt = json['submitted_at'];
@@ -452,6 +740,10 @@ class PromptRecord {
       claudePromptId: json['claude_prompt_id'] as String?,
       error: json['error'] as String?,
       detail: json['detail'] as String?,
+      attachments: _listOf(json['attachments'])
+          .whereType<Map>()
+          .map((item) => AttachmentInfo.fromJson(_mapOf(item)!))
+          .toList(growable: false),
     );
   }
 }

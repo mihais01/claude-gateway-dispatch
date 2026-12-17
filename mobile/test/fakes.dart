@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -132,12 +133,30 @@ class FakeRealtimeClient implements RealtimeClient {
 }
 
 class LoggedRequest {
-  const LoggedRequest(this.method, this.url, this.body, this.headers);
+  const LoggedRequest(
+    this.method,
+    this.url,
+    this.body,
+    this.headers, {
+    this.bodyBytes = const [],
+  });
   final String method;
   final String url;
   final String body;
   final Map<String, String> headers;
+  final List<int> bodyBytes;
 }
+
+Map<String, dynamic> attachmentToJson(AttachmentInfo attachment) => {
+      'id': attachment.id,
+      'session_id': attachment.sessionId,
+      'filename': attachment.filename,
+      'media_type': attachment.mediaType,
+      'size_bytes': attachment.sizeBytes,
+      'sha256': attachment.sha256,
+      'created_at': attachment.createdAt.millisecondsSinceEpoch,
+      'expires_at': attachment.expiresAt.millisecondsSinceEpoch,
+    };
 
 Map<String, dynamic> sessionToJson(Session session) => {
       'id': session.id,
@@ -207,6 +226,46 @@ Map<String, dynamic> promptToJson(PromptRecord prompt) => {
       'claude_prompt_id': prompt.claudePromptId,
       'error': prompt.error,
       'detail': prompt.detail,
+      if (prompt.attachments.isNotEmpty)
+        'attachments': prompt.attachments.map(attachmentToJson).toList(),
+    };
+
+Map<String, dynamic> conversationBlockToJson(ConversationBlock block) => {
+      'type': block.type,
+      if (block.type == 'text' || block.type == 'thinking') 'text': block.text,
+      if (block.type == 'text' || block.type == 'thinking')
+        'truncated': block.truncated,
+      if (block.type == 'image' || block.type == 'document')
+        'media_type': block.mediaType,
+      if (block.mediaId != null) 'media_id': block.mediaId,
+      if (block.byteSize != null) 'byte_size': block.byteSize,
+      if (block.type == 'document') 'name': block.name,
+      if (block.type == 'tool_use') 'id': block.id,
+      if (block.type == 'tool_use') 'name': block.name,
+      if (block.type == 'tool_use') 'input': block.input,
+    };
+
+Map<String, dynamic> conversationItemToJson(ConversationItem item) => {
+      'kind': item.kind,
+      'id': item.id,
+      'ts_ms': item.tsMs,
+      if (item.messageId != null) 'message_id': item.messageId,
+      if (!item.isToolResult)
+        'blocks': item.blocks.map(conversationBlockToJson).toList(),
+      if (item.isToolResult) 'tool_use_id': item.toolUseId,
+      if (item.isToolResult) 'content': item.content,
+      if (item.isToolResult) 'is_error': item.isError,
+      if (item.isToolResult) 'truncated': item.truncated,
+      if (item.isToolResult) 'image_count': item.imageCount,
+      if (item.isToolResult && item.media.isNotEmpty)
+        'media': item.media
+            .map((ref) => {
+                  'id': ref.id,
+                  if (ref.mediaType != null) 'media_type': ref.mediaType,
+                  if (ref.name != null) 'name': ref.name,
+                  if (ref.byteSize != null) 'byte_size': ref.byteSize,
+                })
+            .toList(),
     };
 
 class FakeBackend {
@@ -226,7 +285,20 @@ class FakeBackend {
 
   List<Session> sessions = [];
   List<Interaction> interactions = [];
+  final Map<String, List<AttachmentInfo>> attachments = {};
+  final Map<String, Uint8List> attachmentBytes = {};
+  final Map<String, Uint8List> mediaBytes = {};
+  int? nextUploadStatus;
+  String? nextUploadMessage;
+  int _attachmentCounter = 0;
   Map<String, List<PromptRecord>> prompts = {};
+  Map<String, List<ConversationItem>> conversations = {};
+  bool conversationAvailable = true;
+  int? nextConversationErrorStatus;
+  String? nextConversationErrorMessage;
+  int conversationCalls = 0;
+  int conversationBeforeCalls = 0;
+  int conversationAfterCalls = 0;
   List<PublicDevice> devices = [];
   HealthStatus health = const HealthStatus(
     status: 'ok',
@@ -272,8 +344,9 @@ class FakeBackend {
     requests.add(LoggedRequest(
       request.method,
       request.url.toString(),
-      request.body,
+      utf8.decode(request.bodyBytes, allowMalformed: true),
       Map<String, String>.from(request.headers),
+      bodyBytes: request.bodyBytes,
     ));
     if (networkDown) {
       throw const SocketException('network down');
@@ -419,6 +492,135 @@ class FakeBackend {
       return _json({'interaction': interactionToJson(updated)});
     }
 
+    final conversationMatch =
+        RegExp(r'^/api/v1/sessions/([^/]+)/conversation$').firstMatch(path);
+    if (method == 'GET' && conversationMatch != null) {
+      conversationCalls++;
+      if (nextConversationErrorStatus != null) {
+        final status = nextConversationErrorStatus!;
+        final message = nextConversationErrorMessage ?? 'conversation error';
+        nextConversationErrorStatus = null;
+        nextConversationErrorMessage = null;
+        return _json({
+          'error': status == 409 ? 'cursor_stale' : 'http_$status',
+          'message': message,
+        }, status);
+      }
+      final sessionId = Uri.decodeComponent(conversationMatch.group(1)!);
+      final all = conversations[sessionId] ?? const <ConversationItem>[];
+      final limit = int.tryParse(request.url.queryParameters['limit'] ?? '') ?? 50;
+      final before = request.url.queryParameters['before'];
+      final after = request.url.queryParameters['after'];
+      final available = conversationAvailable;
+      int cursorIndex(String cursor) =>
+          int.tryParse(cursor.replaceFirst('idx:', '')) ?? 0;
+      var start = 0;
+      var end = all.length;
+      var hasMore = false;
+      if (!available) {
+        start = 0;
+        end = 0;
+      } else if (before != null) {
+        conversationBeforeCalls++;
+        end = cursorIndex(before).clamp(0, all.length);
+        start = (end - limit).clamp(0, end);
+        hasMore = start > 0;
+      } else if (after != null) {
+        conversationAfterCalls++;
+        start = cursorIndex(after).clamp(0, all.length);
+        end = (start + limit).clamp(0, all.length);
+        hasMore = end < all.length;
+      } else {
+        start = (all.length - limit).clamp(0, all.length);
+        end = all.length;
+        hasMore = start > 0;
+      }
+      final pageItems = available && start < end
+          ? all.sublist(start, end)
+          : const <ConversationItem>[];
+      return _json({
+        'session_id': sessionId,
+        'available': available,
+        'items': pageItems.map(conversationItemToJson).toList(),
+        'has_more': hasMore,
+        'before_cursor': available && start > 0 ? 'idx:$start' : null,
+        'after_cursor': available ? 'idx:$end' : null,
+      });
+    }
+    final uploadMatch =
+        RegExp(r'^/api/v1/sessions/([^/]+)/attachments$').firstMatch(path);
+    if (method == 'POST' && uploadMatch != null) {
+      if (nextUploadStatus != null) {
+        final status = nextUploadStatus!;
+        final message = nextUploadMessage ?? 'upload failed';
+        nextUploadStatus = null;
+        nextUploadMessage = null;
+        return _json({'error': 'upload_failed', 'message': message}, status);
+      }
+      final sessionId = Uri.decodeComponent(uploadMatch.group(1)!);
+      if (!sessions.any((session) => session.id == sessionId)) {
+        return _json({'error': 'session_not_found', 'message': 'session not found'}, 404);
+      }
+      final bytes = request.bodyBytes;
+      if (bytes.isEmpty) {
+        return _json(
+          {'error': 'invalid_attachment', 'message': 'attachment must not be empty'},
+          400,
+        );
+      }
+      final now = DateTime.now();
+      final info = AttachmentInfo(
+        id: 'attachment-${++_attachmentCounter}',
+        sessionId: sessionId,
+        filename: request.url.queryParameters['filename'] ?? 'file',
+        mediaType: request.headers['content-type'] ?? 'application/octet-stream',
+        sizeBytes: bytes.length,
+        sha256: 'synthetic-sha256',
+        createdAt: now,
+        expiresAt: now.add(const Duration(days: 7)),
+      );
+      attachments.putIfAbsent(sessionId, () => []).add(info);
+      attachmentBytes[info.id] = bytes;
+      return _json({'attachment': attachmentToJson(info)}, 201);
+    }
+    final attachmentMatch = RegExp(
+      r'^/api/v1/sessions/([^/]+)/attachments/([^/]+)$',
+    ).firstMatch(path);
+    if (method == 'GET' && attachmentMatch != null) {
+      final sessionId = Uri.decodeComponent(attachmentMatch.group(1)!);
+      final id = Uri.decodeComponent(attachmentMatch.group(2)!);
+      final list = attachments[sessionId] ?? const <AttachmentInfo>[];
+      AttachmentInfo? info;
+      for (final item in list) {
+        if (item.id == id) info = item;
+      }
+      final bytes = attachmentBytes[id];
+      if (info == null || bytes == null) {
+        return _json(
+          {'error': 'attachment_not_found', 'message': 'attachment not found'},
+          404,
+        );
+      }
+      return http.Response.bytes(
+        bytes,
+        200,
+        headers: {'content-type': info.mediaType},
+      );
+    }
+    final mediaMatch =
+        RegExp(r'^/api/v1/sessions/([^/]+)/media/([^/]+)$').firstMatch(path);
+    if (method == 'GET' && mediaMatch != null) {
+      final id = Uri.decodeComponent(mediaMatch.group(2)!);
+      final bytes = mediaBytes[id];
+      if (bytes == null) {
+        return _json({'error': 'media_not_found', 'message': 'media not found'}, 404);
+      }
+      return http.Response.bytes(
+        bytes,
+        200,
+        headers: {'content-type': 'application/octet-stream'},
+      );
+    }
     final promptsMatch = RegExp(r'^/api/v1/sessions/([^/]+)/prompts$').firstMatch(path);
     if (promptsMatch != null) {
       final sessionId = Uri.decodeComponent(promptsMatch.group(1)!);
@@ -433,8 +635,32 @@ class FakeBackend {
         final body = _decode(request.body);
         promptBodies.add(body);
         final text = (body['prompt'] as String?) ?? '';
-        if (text.trim().isEmpty) {
+        final attachmentIds = (body['attachment_ids'] as List? ?? const [])
+            .map((item) => item.toString())
+            .toList();
+        if (text.trim().isEmpty && attachmentIds.isEmpty) {
           return _json({'error': 'invalid_prompt', 'message': 'prompt must not be empty'}, 400);
+        }
+        if (attachmentIds.length > 5) {
+          return _json(
+            {'error': 'invalid_attachment', 'message': 'at most 5 attachments are allowed per prompt'},
+            400,
+          );
+        }
+        final attached = <AttachmentInfo>[];
+        for (final id in attachmentIds) {
+          final list = attachments[sessionId] ?? const <AttachmentInfo>[];
+          AttachmentInfo? match;
+          for (final item in list) {
+            if (item.id == id) match = item;
+          }
+          if (match == null) {
+            return _json(
+              {'error': 'attachment_not_found', 'message': 'attachment not found'},
+              404,
+            );
+          }
+          attached.add(match);
         }
         final requestId = body['client_request_id'] as String?;
         final list = prompts.putIfAbsent(sessionId, () => []);
@@ -450,7 +676,9 @@ class FakeBackend {
           id: 'prompt-${++_promptCounter}',
           sessionId: sessionId,
           clientRequestId: requestId,
-          prompt: text,
+          prompt: text.trim().isEmpty
+              ? 'Please inspect the attached file(s).'
+              : text,
           status: nextPromptStatus,
           createdAt: now,
           updatedAt: now,
@@ -459,6 +687,7 @@ class FakeBackend {
           claudePromptId: null,
           error: null,
           detail: null,
+          attachments: attached,
         );
         list.insert(0, record);
         return _json({'prompt': promptToJson(record), 'deduplicated': false}, 202);
@@ -605,6 +834,55 @@ class FakeBackend {
       headers: {'content-type': 'application/json'},
     );
   }
+}
+
+ConversationItem makeUserMessage(
+  String id,
+  String text, {
+  int? tsMs,
+}) {
+  return ConversationItem(
+    kind: 'user_message',
+    id: id,
+    tsMs: tsMs ?? DateTime.now().millisecondsSinceEpoch,
+    blocks: [ConversationBlock(type: 'text', text: text)],
+  );
+}
+
+ConversationItem makeAssistantMessage(
+  String id,
+  List<ConversationBlock> blocks, {
+  String? messageId,
+  int? tsMs,
+}) {
+  return ConversationItem(
+    kind: 'assistant_message',
+    id: id,
+    messageId: messageId ?? id.replaceFirst('assistant:', ''),
+    tsMs: tsMs ?? DateTime.now().millisecondsSinceEpoch,
+    blocks: blocks,
+  );
+}
+
+ConversationItem makeToolResult(
+  String id,
+  String toolUseId,
+  String content, {
+  bool isError = false,
+  int? tsMs,
+  int imageCount = 0,
+  List<MediaRef> media = const [],
+}) {
+  return ConversationItem(
+    kind: 'tool_result',
+    id: id,
+    tsMs: tsMs ?? DateTime.now().millisecondsSinceEpoch,
+    toolUseId: toolUseId,
+    content: content,
+    isError: isError,
+    imageCount: imageCount,
+    media: media,
+  );
 }
 
 Session makeSession({

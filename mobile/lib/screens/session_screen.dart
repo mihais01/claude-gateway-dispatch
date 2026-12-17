@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 
@@ -7,8 +7,13 @@ import '../app_scope.dart';
 import '../controllers/app_controller.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
+import '../services/platform_files.dart';
+import '../theme.dart';
+import '../utils/conversation_merge.dart';
+import '../utils/conversation_timeline.dart';
 import '../utils/format.dart';
 import '../widgets/common.dart';
+import '../widgets/conversation.dart';
 import 'permission_screen.dart';
 
 class SessionScreen extends StatefulWidget {
@@ -20,12 +25,28 @@ class SessionScreen extends StatefulWidget {
   State<SessionScreen> createState() => _SessionScreenState();
 }
 
-class _SessionScreenState extends State<SessionScreen> {
+class _SessionScreenState extends State<SessionScreen> with WidgetsBindingObserver {
   final _draftController = TextEditingController();
+  final _scrollController = ScrollController();
   AppController? _controller;
+  Timer? _pollTimer;
   bool _initialized = false;
   bool _settingProgrammatic = false;
   String? _sendError;
+  bool _nearBottom = true;
+  bool _firstScrollDone = false;
+  int _lastEntryCount = 0;
+  bool _conversationStarted = false;
+  bool _sessionLookupStarted = false;
+  bool _sessionLookupDone = false;
+  final List<_StagedAttachment> _stagedAttachments = [];
+  int _stagedCounter = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
 
   @override
   void didChangeDependencies() {
@@ -34,7 +55,76 @@ class _SessionScreenState extends State<SessionScreen> {
     if (!_initialized) {
       _initialized = true;
       _draftController.addListener(_onDraftChanged);
+      _scrollController.addListener(_onScroll);
       unawaited(_loadDraft(_controller!));
+      unawaited(_ensureSessionLoaded());
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_conversationStarted) return;
+    if (state == AppLifecycleState.resumed) {
+      _startConversation();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden) {
+      _pollTimer?.cancel();
+      _pollTimer = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _pollTimer?.cancel();
+    _scrollController.removeListener(_onScroll);
+    _scrollController.dispose();
+    _draftController.removeListener(_onDraftChanged);
+    _draftController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _ensureSessionLoaded() async {
+    final controller = _controller;
+    if (controller == null) return;
+    if (controller.sessionById(widget.sessionId) != null) {
+      _sessionLookupDone = true;
+      return;
+    }
+    if (_sessionLookupStarted) return;
+    _sessionLookupStarted = true;
+    await controller.refreshSessions();
+    if (!mounted) return;
+    setState(() => _sessionLookupDone = true);
+  }
+
+  void _startConversation() {
+    _pollTimer?.cancel();
+    final controller = _controller;
+    if (controller == null) return;
+    unawaited(controller.loadConversation(widget.sessionId));
+    unawaited(controller.refreshPrompts(widget.sessionId));
+    _pollTimer = Timer.periodic(const Duration(milliseconds: 1500), (_) {
+      if (!mounted) return;
+      unawaited(_controller?.refreshConversationDelta(widget.sessionId));
+    });
+  }
+
+  void _onScroll() {
+    if (!_scrollController.hasClients) return;
+    final position = _scrollController.position;
+    _nearBottom = position.pixels <= 120;
+    if (position.pixels >= position.maxScrollExtent - 200) {
+      final controller = _controller;
+      final state = controller?.conversationFor(widget.sessionId);
+      if (state != null &&
+          state.loaded &&
+          state.hasMore &&
+          !state.loadingOlder &&
+          state.beforeCursor != null) {
+        unawaited(controller!.loadOlderConversation(widget.sessionId));
+      }
     }
   }
 
@@ -56,28 +146,123 @@ class _SessionScreenState extends State<SessionScreen> {
     if (mounted) setState(() {});
   }
 
-  @override
-  void dispose() {
-    _draftController.removeListener(_onDraftChanged);
-    _draftController.dispose();
-    super.dispose();
+  Future<void> _refreshAll() async {
+    final controller = _controller;
+    if (controller == null) return;
+    await Future.wait([
+      controller.loadConversation(widget.sessionId),
+      controller.refreshSessions(),
+      controller.refreshInteractions(),
+      controller.refreshPrompts(widget.sessionId),
+    ]);
+  }
+
+  Future<void> _showAttachmentPicker() async {
+    final imagesOnly = await showModalBottomSheet<bool>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              key: const Key('attach-photos'),
+              leading: const Icon(Icons.photo_outlined),
+              title: const Text('Photos'),
+              subtitle: const Text('Pick one or more pictures'),
+              onTap: () => Navigator.of(sheetContext).pop(true),
+            ),
+            ListTile(
+              key: const Key('attach-files'),
+              leading: const Icon(Icons.insert_drive_file_outlined),
+              title: const Text('Files'),
+              subtitle: const Text('Any document type'),
+              onTap: () => Navigator.of(sheetContext).pop(false),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (imagesOnly == null || !mounted) return;
+    await _pickAttachments(imagesOnly: imagesOnly);
+  }
+
+  Future<void> _pickAttachments({required bool imagesOnly}) async {
+    try {
+      final picked = await PlatformFiles.instance.pick(imagesOnly: imagesOnly);
+      if (!mounted || picked.isEmpty) return;
+      final additions = <_StagedAttachment>[];
+      var count = _stagedAttachments.length;
+      var totalBytes = _stagedAttachments.fold<int>(
+        0,
+        (sum, item) => sum + item.size,
+      );
+      String? error;
+      for (final file in picked) {
+        if (count >= 5) {
+          error = 'At most 5 attachments per prompt';
+          break;
+        }
+        if (file.size <= 0 || file.size > 25 * 1024 * 1024) {
+          error = '${file.name} exceeds the 25 MiB limit';
+          continue;
+        }
+        if (totalBytes + file.size > 50 * 1024 * 1024) {
+          error = 'Attachments exceed the 50 MiB total limit';
+          break;
+        }
+        additions.add(_StagedAttachment(
+          id: 'staged-${_stagedCounter++}',
+          path: file.path,
+          name: file.name,
+          mime: file.mime,
+          size: file.size,
+        ));
+        count++;
+        totalBytes += file.size;
+      }
+      if (!mounted) return;
+      setState(() {
+        _stagedAttachments.addAll(additions);
+        if (error != null) _sendError = error;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _sendError = 'Could not open file picker.');
+    }
   }
 
   Future<void> _send() async {
     final controller = _controller;
     if (controller == null) return;
     final text = _draftController.text;
-    if (text.trim().isEmpty || controller.sendingSessions.contains(widget.sessionId)) {
+    final staged = List<_StagedAttachment>.from(_stagedAttachments);
+    if ((text.trim().isEmpty && staged.isEmpty) ||
+        controller.sendingSessions.contains(widget.sessionId)) {
       return;
     }
     setState(() => _sendError = null);
     try {
-      await controller.submitPrompt(widget.sessionId, text);
+      final attachmentIds = <String>[];
+      for (final item in staged) {
+        final bytes = await File(item.path).readAsBytes();
+        final uploaded = await controller.uploadAttachment(
+          widget.sessionId,
+          filename: item.name,
+          mediaType: item.mime,
+          bytes: bytes,
+        );
+        attachmentIds.add(uploaded.id);
+      }
+      await controller.submitPrompt(
+        widget.sessionId,
+        text,
+        attachmentIds: attachmentIds,
+      );
       if (!mounted) return;
       _settingProgrammatic = true;
       _draftController.clear();
       _settingProgrammatic = false;
-      setState(() {});
+      setState(() => _stagedAttachments.clear());
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Prompt queued for delivery')),
       );
@@ -87,7 +272,8 @@ class _SessionScreenState extends State<SessionScreen> {
       setState(() => _sendError = error.message);
     } catch (_) {
       if (!mounted) return;
-      setState(() => _sendError = 'Could not send the prompt. Your draft was kept.');
+      setState(() =>
+          _sendError = 'Could not send the prompt. Your draft and attachments were kept.');
     }
   }
 
@@ -140,65 +326,137 @@ class _SessionScreenState extends State<SessionScreen> {
       builder: (sheetContext) {
         return StatefulBuilder(
           builder: (context, setSheetState) {
-            final prefs = controller.sessionNotificationPrefsFor(session.id);
-            Future<void> update({bool? muted, bool? reminders}) async {
-              try {
-                await controller.updateSessionNotificationPrefs(
-                  session.id,
-                  muted: muted ?? prefs.muted,
-                  remindersEnabled: reminders ?? prefs.remindersEnabled,
-                );
-                if (sheetContext.mounted) setSheetState(() {});
-                if (mounted) setState(() {});
-              } on ApiException catch (error) {
-                if (sheetContext.mounted && !error.isUnauthorized) {
-                  ScaffoldMessenger.of(sheetContext).showSnackBar(
-                    SnackBar(content: Text(error.message)),
-                  );
+            return ListenableBuilder(
+              listenable: controller,
+              builder: (context, _) {
+                final liveSession = controller.sessionById(session.id) ?? session;
+                final prefs = controller.sessionNotificationPrefsFor(session.id);
+                Future<void> update({bool? muted, bool? reminders}) async {
+                  try {
+                    await controller.updateSessionNotificationPrefs(
+                      session.id,
+                      muted: muted ?? prefs.muted,
+                      remindersEnabled: reminders ?? prefs.remindersEnabled,
+                    );
+                    if (sheetContext.mounted) setSheetState(() {});
+                    if (mounted) setState(() {});
+                  } on ApiException catch (error) {
+                    if (sheetContext.mounted && !error.isUnauthorized) {
+                      ScaffoldMessenger.of(sheetContext).showSnackBar(
+                        SnackBar(content: Text(error.message)),
+                      );
+                    }
+                  }
                 }
-              }
-            }
 
+                return SafeArea(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Notifications for this session',
+                          style: Theme.of(context)
+                              .textTheme
+                              .titleMedium
+                              ?.copyWith(fontWeight: FontWeight.w700),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          liveSession.displayName,
+                          key: const Key('session-notification-sheet-name'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                color: Theme.of(context).colorScheme.onSurfaceVariant,
+                              ),
+                        ),
+                        const SizedBox(height: 8),
+                        SwitchListTile(
+                          key: const Key('session-mute-switch'),
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Mute notifications for this session'),
+                          subtitle: const Text('Suppresses all notifications, including permissions'),
+                          value: prefs.muted,
+                          onChanged: (value) => update(muted: value),
+                        ),
+                        SwitchListTile(
+                          key: const Key('session-reminders-switch'),
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Permission reminders'),
+                          subtitle: const Text('Remind me if a permission request stays unanswered'),
+                          value: prefs.remindersEnabled,
+                          onChanged: prefs.muted ? null : (value) => update(reminders: value),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _openInteraction(String interactionId) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PermissionScreen(interactionId: interactionId),
+      ),
+    );
+  }
+
+  Future<void> _answerQuestion(
+    Interaction interaction,
+    Map<String, String> answers,
+  ) async {
+    final controller = _controller;
+    if (controller == null) return;
+    await controller.respondQuestion(interaction, answers);
+  }
+
+  Future<void> _showSessionInfoSheet(Session session) async {
+    final controller = _controller;
+    if (controller == null) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetContext) {
+        return ListenableBuilder(
+          listenable: controller,
+          builder: (context, _) {
+            final live = controller.sessionById(session.id) ?? session;
+            final theme = Theme.of(context);
             return SafeArea(
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+                key: const Key('session-info-sheet'),
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      'Notifications for this session',
-                      style: Theme.of(context)
-                          .textTheme
-                          .titleMedium
-                          ?.copyWith(fontWeight: FontWeight.w700),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      session.title.isEmpty ? session.id : session.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Session info',
+                            style: theme.textTheme.titleMedium
+                                ?.copyWith(fontWeight: FontWeight.w700),
                           ),
+                        ),
+                        SessionStateBadge(live.state),
+                      ],
                     ),
-                    const SizedBox(height: 8),
-                    SwitchListTile(
-                      key: const Key('session-mute-switch'),
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Mute notifications for this session'),
-                      subtitle: const Text('Suppresses all notifications, including permissions'),
-                      value: prefs.muted,
-                      onChanged: (value) => update(muted: value),
-                    ),
-                    SwitchListTile(
-                      key: const Key('session-reminders-switch'),
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Permission reminders'),
-                      subtitle: const Text('Remind me if a permission request stays unanswered'),
-                      value: prefs.remindersEnabled,
-                      onChanged: prefs.muted ? null : (value) => update(reminders: value),
-                    ),
+                    const SizedBox(height: 10),
+                    InfoRow('Name', live.displayName),
+                    InfoRow('Session', live.id, monospace: true),
+                    InfoRow('Directory', live.cwd, monospace: true),
+                    if (live.currentTool != null)
+                      InfoRow('Current tool', live.currentTool!, monospace: true),
+                    InfoRow('Last activity', formatRelative(live.lastActivity)),
                   ],
                 ),
               ),
@@ -217,19 +475,73 @@ class _SessionScreenState extends State<SessionScreen> {
     final scheme = theme.colorScheme;
     if (session == null) {
       return Scaffold(
-        appBar: AppBar(title: const Text('Session')),
-        body: const EmptyState(
-          icon: Icons.terminal_outlined,
-          title: 'Session not found',
-          message: 'It may have been removed when the workstation state changed.',
+        appBar: AppBar(
+          title: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Session'),
+              if (!_sessionLookupDone)
+                Text(
+                  'Loading…',
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+            ],
+          ),
         ),
+        body: _sessionLookupDone
+            ? const EmptyState(
+                icon: Icons.terminal_outlined,
+                title: 'Session not found',
+                message: 'It may have been removed when the workstation state changed.',
+              )
+            : const Center(child: CircularProgressIndicator()),
       );
     }
-    final pendingInteractions = controller.interactionsForSession(session.id);
+    if (!_conversationStarted) {
+      _conversationStarted = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _startConversation();
+      });
+    }
+    final conversation = controller.conversationFor(session.id);
     final prompts = controller.promptsFor(session.id);
-    final events = controller.eventsForSession(session.id);
+    final entries = buildConversationEntries(
+      items: conversation.items,
+      prompts: prompts,
+      sessionId: session.id,
+    );
+    final toolResults = <String, ConversationItem>{
+      for (final item in conversation.items)
+        if (item.isToolResult && item.toolUseId != null && item.toolUseId!.isNotEmpty)
+          item.toolUseId!: item,
+    };
+    final nodes = buildConversationNodes(
+      entries: entries,
+      toolResults: toolResults,
+      groupActivity: controller.groupConversationActivity,
+    );
+    final pendingInteractions = controller.interactionsForSession(session.id);
     final sending = controller.sendingSessions.contains(session.id);
-    final canSend = _draftController.text.trim().isNotEmpty && !sending;
+    final canSend = (_draftController.text.trim().isNotEmpty ||
+            _stagedAttachments.isNotEmpty) &&
+        !sending;
+    final showProject = session.title.isNotEmpty &&
+        session.project.isNotEmpty &&
+        session.project != session.title;
+
+    final shouldScrollToBottom = conversation.loaded &&
+        nodes.isNotEmpty &&
+        (!_firstScrollDone || (_nearBottom && nodes.length > _lastEntryCount));
+    if (conversation.loaded) {
+      _firstScrollDone = true;
+      _lastEntryCount = nodes.length;
+    }
+    if (shouldScrollToBottom) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_scrollController.hasClients) return;
+        _scrollController.jumpTo(0);
+      });
+    }
 
     return Scaffold(
       appBar: AppBar(
@@ -237,18 +549,27 @@ class _SessionScreenState extends State<SessionScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              session.project.isEmpty ? 'Session' : session.project,
-              style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
-            ),
-            Text(
-              session.title,
+              session.displayName,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+              style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
             ),
+            if (showProject)
+              Text(
+                session.project,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+              ),
           ],
         ),
         actions: [
+          IconButton(
+            key: const Key('session-info-btn'),
+            tooltip: 'Session info',
+            icon: const Icon(Icons.info_outline),
+            onPressed: () => _showSessionInfoSheet(session),
+          ),
           IconButton(
             key: const Key('session-notifications-btn'),
             tooltip: 'Session notifications',
@@ -264,225 +585,18 @@ class _SessionScreenState extends State<SessionScreen> {
       body: Column(
         children: [
           Expanded(
-            child: RefreshIndicator(
-              onRefresh: () async {
-                await controller.refreshSessions();
-                await controller.refreshInteractions();
-                await controller.refreshPrompts(session.id);
-              },
-              child: ListView(
-                key: const Key('session-list'),
-                physics: const AlwaysScrollableScrollPhysics(),
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
-                children: [
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(14),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  session.title.isEmpty ? session.id : session.title,
-                                  style: theme.textTheme.titleSmall
-                                      ?.copyWith(fontWeight: FontWeight.w700),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              SessionStateBadge(session.state),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          InfoRow('Session', session.id, monospace: true),
-                          InfoRow('Directory', session.cwd, monospace: true),
-                          if (session.currentTool != null)
-                            InfoRow('Current tool', session.currentTool!, monospace: true),
-                          InfoRow('Last activity', formatRelative(session.lastActivity)),
-                        ],
-                      ),
-                    ),
-                  ),
-                  if (pendingInteractions.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    for (final interaction in pendingInteractions)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: Card(
-                          color: scheme.tertiaryContainer,
-                          child: Padding(
-                            padding: const EdgeInsets.all(12),
-                            child: Row(
-                              children: [
-                                Icon(Icons.gpp_maybe_outlined,
-                                    color: scheme.onTertiaryContainer),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        'Permission needed · ${interaction.toolName}',
-                                        style: theme.textTheme.titleSmall?.copyWith(
-                                          color: scheme.onTertiaryContainer,
-                                          fontWeight: FontWeight.w700,
-                                        ),
-                                      ),
-                                      Text(
-                                        interaction.summary,
-                                        maxLines: 2,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: theme.textTheme.bodySmall?.copyWith(
-                                          color: scheme.onTertiaryContainer,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                FilledButton.tonal(
-                                  onPressed: () {
-                                    Navigator.of(context).push(
-                                      MaterialPageRoute<void>(
-                                        builder: (_) => PermissionScreen(
-                                            interactionId: interaction.id),
-                                      ),
-                                    );
-                                  },
-                                  child: const Text('Review'),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                  const SectionHeader('Latest exchange'),
-                  if (session.lastPrompt.isEmpty && session.lastAssistant.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: Text(
-                        'No messages recorded yet.',
-                        style: theme.textTheme.bodySmall
-                            ?.copyWith(color: scheme.onSurfaceVariant),
-                      ),
-                    ),
-                  if (session.lastPrompt.isNotEmpty) ...[
-                    _MessageCard(
-                      label: 'YOU',
-                      child: SelectableText(
-                        session.lastPrompt,
-                        style: theme.textTheme.bodyMedium,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                  ],
-                  if (session.lastAssistant.isNotEmpty)
-                    _MessageCard(
-                      label: 'CLAUDE',
-                      child: MarkdownText(session.lastAssistant),
-                    ),
-                  SectionHeader(
-                    'Prompt delivery',
-                    trailing: Text(
-                      '${prompts.length} total',
-                      style: theme.textTheme.bodySmall
-                          ?.copyWith(color: scheme.onSurfaceVariant),
-                    ),
-                  ),
-                  if (prompts.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: Text(
-                        'No prompts submitted from this device yet.',
-                        style: theme.textTheme.bodySmall
-                            ?.copyWith(color: scheme.onSurfaceVariant),
-                      ),
-                    )
-                  else
-                    for (final prompt in prompts.take(10))
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: _PromptCard(
-                          prompt: prompt,
-                          onRetry: prompt.status == PromptStatus.failed ||
-                                  prompt.status == PromptStatus.deliveryUncertain
-                              ? () => _retryPrompt(prompt)
-                              : null,
-                        ),
-                      ),
-                  SectionHeader(
-                    'Activity',
-                    trailing: Text(
-                      events.isEmpty ? '' : '${events.length} recent events',
-                      style: theme.textTheme.bodySmall
-                          ?.copyWith(color: scheme.onSurfaceVariant),
-                    ),
-                  ),
-                  if (events.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: Text(
-                        'Events for this session will appear here.',
-                        style: theme.textTheme.bodySmall
-                            ?.copyWith(color: scheme.onSurfaceVariant),
-                      ),
-                    )
-                  else
-                    for (final event in events.take(60))
-                      Card(
-                        margin: const EdgeInsets.only(bottom: 8),
-                        child: ExpansionTile(
-                          tilePadding: const EdgeInsets.symmetric(horizontal: 12),
-                          childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-                          title: Text(event.summary, style: theme.textTheme.bodySmall),
-                          subtitle: Padding(
-                            padding: const EdgeInsets.only(top: 4),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    event.kind,
-                                    style: theme.textTheme.labelSmall?.copyWith(
-                                      fontFamily: 'monospace',
-                                      color: scheme.primary,
-                                    ),
-                                  ),
-                                ),
-                                Text(
-                                  formatRelative(event.ts),
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    color: scheme.onSurfaceVariant,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          children: [
-                            Container(
-                              width: double.infinity,
-                              padding: const EdgeInsets.all(10),
-                              decoration: BoxDecoration(
-                                color: scheme.surfaceContainerHighest
-                                    .withValues(alpha: 0.55),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: SelectableText(
-                                const JsonEncoder.withIndent('  ').convert({
-                                  'seq': event.seq,
-                                  'ts_ms': event.tsMs,
-                                  if (event.detail != null) 'detail': event.detail,
-                                }),
-                                style: theme.textTheme.bodySmall
-                                    ?.copyWith(fontFamily: 'monospace'),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                ],
-              ),
+            child: _ConversationBody(
+              conversation: conversation,
+              nodes: nodes,
+              toolResults: toolResults,
+              sessionId: session.id,
+              pendingInteractions: pendingInteractions,
+              scrollController: _scrollController,
+              onRefresh: _refreshAll,
+              onRetryPrompt: _retryPrompt,
+              onRetryLoad: () => controller.loadConversation(session.id),
+              onOpenInteraction: _openInteraction,
+              onAnswerQuestion: _answerQuestion,
             ),
           ),
           Container(
@@ -502,6 +616,28 @@ class _SessionScreenState extends State<SessionScreen> {
                       ErrorBanner(_sendError!),
                       const SizedBox(height: 8),
                     ],
+                    if (_stagedAttachments.isNotEmpty) ...[
+                      SizedBox(
+                        height: 62,
+                        child: ListView(
+                          scrollDirection: Axis.horizontal,
+                          children: [
+                            for (final item in _stagedAttachments)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 8, bottom: 6),
+                                child: _StagedAttachmentChip(
+                                  item: item,
+                                  onRemove: sending
+                                      ? null
+                                      : () => setState(() => _stagedAttachments
+                                          .removeWhere((entry) => entry.id == item.id)),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                    ],
                     TextField(
                       key: const Key('session-composer'),
                       controller: _draftController,
@@ -511,7 +647,12 @@ class _SessionScreenState extends State<SessionScreen> {
                       textCapitalization: TextCapitalization.sentences,
                       decoration: InputDecoration(
                         hintText: 'Send a prompt to this session…',
-                        prefixIcon: const Icon(Icons.edit_outlined),
+                        prefixIcon: IconButton(
+                          key: const Key('session-attach'),
+                          tooltip: 'Attach photo or file',
+                          icon: const Icon(Icons.attach_file),
+                          onPressed: sending ? null : _showAttachmentPicker,
+                        ),
                         suffixIcon: Padding(
                           padding: const EdgeInsets.all(6),
                           child: FilledButton.icon(
@@ -546,115 +687,335 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 }
 
-class _MessageCard extends StatelessWidget {
-  const _MessageCard({required this.label, required this.child});
+class _ConversationBody extends StatelessWidget {
+  const _ConversationBody({
+    required this.conversation,
+    required this.nodes,
+    required this.toolResults,
+    required this.sessionId,
+    required this.pendingInteractions,
+    required this.scrollController,
+    required this.onRefresh,
+    required this.onRetryPrompt,
+    required this.onRetryLoad,
+    required this.onOpenInteraction,
+    required this.onAnswerQuestion,
+  });
 
-  final String label;
-  final Widget child;
+  final ConversationState conversation;
+  final List<ConversationNode> nodes;
+  final Map<String, ConversationItem> toolResults;
+  final String sessionId;
+  final List<Interaction> pendingInteractions;
+  final ScrollController scrollController;
+  final Future<void> Function() onRefresh;
+  final void Function(PromptRecord prompt) onRetryPrompt;
+  final VoidCallback onRetryLoad;
+  final void Function(String interactionId) onOpenInteraction;
+  final Future<void> Function(
+    Interaction interaction,
+    Map<String, String> answers,
+  ) onAnswerQuestion;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!conversation.loaded && conversation.error == null) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (!conversation.loaded && conversation.error != null) {
+      return RefreshIndicator(
+        onRefresh: onRefresh,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          children: [
+            const SizedBox(height: 80),
+            EmptyState(
+              icon: Icons.cloud_off_outlined,
+              title: 'Could not load conversation',
+              message: conversation.error,
+            ),
+            Center(
+              child: TextButton(
+                key: const Key('conversation-retry-load'),
+                onPressed: onRetryLoad,
+                child: const Text('Retry'),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+    if (conversation.loaded && !conversation.available) {
+      return RefreshIndicator(
+        onRefresh: onRefresh,
+        child: ListView(
+          key: const Key('conversation-list'),
+          physics: const AlwaysScrollableScrollPhysics(),
+          children: const [
+            SizedBox(height: 80),
+            EmptyState(
+              icon: Icons.chat_bubble_outline,
+              title: 'Conversation unavailable',
+              message: 'This session does not have a readable transcript yet.',
+            ),
+          ],
+        ),
+      );
+    }
+    final inlineInteractionIds = <String>{};
+    for (final item in conversation.items) {
+      if (!item.isAssistantMessage) continue;
+      for (final block in item.blocks) {
+        if (block.type != 'tool_use') continue;
+        final match = pendingInteractionForToolUse(
+          toolName: block.name,
+          input: block.input,
+          interactions: pendingInteractions,
+        );
+        if (match != null) inlineInteractionIds.add(match.id);
+      }
+    }
+    final bottomPending = pendingInteractions
+        .where((interaction) => !inlineInteractionIds.contains(interaction.id))
+        .toList(growable: false);
+    final hasOlderIndicator = conversation.hasMore || conversation.loadingOlder;
+    final itemCount = bottomPending.length + nodes.length + (hasOlderIndicator ? 1 : 0);
+    if (nodes.isEmpty && bottomPending.isEmpty) {
+      return RefreshIndicator(
+        onRefresh: onRefresh,
+        child: ListView(
+          key: const Key('conversation-list'),
+          physics: const AlwaysScrollableScrollPhysics(),
+          children: const [
+            SizedBox(height: 80),
+            EmptyState(
+              icon: Icons.chat_bubble_outline,
+              title: 'No messages yet',
+              message: 'Send a prompt below to start the conversation.',
+            ),
+          ],
+        ),
+      );
+    }
+    return RefreshIndicator(
+      onRefresh: onRefresh,
+      child: ListView.builder(
+        key: const Key('conversation-list'),
+        controller: scrollController,
+        reverse: true,
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+        itemCount: itemCount,
+        itemBuilder: (context, index) {
+          if (index < bottomPending.length) {
+            return _PendingInteractionCard(
+              interaction: bottomPending[index],
+              onReview: () => onOpenInteraction(bottomPending[index].id),
+            );
+          }
+          final entryIndex = index - bottomPending.length;
+          if (entryIndex < nodes.length) {
+            final node = nodes[nodes.length - 1 - entryIndex];
+            return ConversationNodeTile(
+              key: ValueKey('node-${node.id}'),
+              node: node,
+              toolResults: toolResults,
+              sessionId: sessionId,
+              pendingInteractions: pendingInteractions,
+              onRetryPrompt: onRetryPrompt,
+              onOpenInteraction: onOpenInteraction,
+              onAnswerQuestion: onAnswerQuestion,
+            );
+          }
+          if (conversation.loadingOlder) {
+            return const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: Center(
+                child: SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
+            );
+          }
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Center(
+              child: Text(
+                'Scroll up to load older messages',
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _PendingInteractionCard extends StatelessWidget {
+  const _PendingInteractionCard({
+    required this.interaction,
+    required this.onReview,
+  });
+
+  final Interaction interaction;
+  final VoidCallback onReview;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              label,
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: scheme.primary,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 0.5,
+    return Padding(
+      padding: const EdgeInsets.only(top: 4, bottom: 8),
+      child: Card(
+        color: scheme.tertiaryContainer,
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Row(
+            children: [
+              Icon(Icons.gpp_maybe_outlined, color: scheme.onTertiaryContainer),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      interaction.isQuestion
+                          ? 'Question from Claude'
+                          : interaction.kind == 'plan'
+                              ? 'Plan approval needed'
+                              : 'Permission needed · ${interaction.toolName}',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        color: scheme.onTertiaryContainer,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    Text(
+                      interaction.displaySummary,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onTertiaryContainer,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
-            const SizedBox(height: 6),
-            child,
-          ],
+              const SizedBox(width: 8),
+              FilledButton.tonal(
+                key: Key('conversation-review-${interaction.id}'),
+                onPressed: onReview,
+                child: const Text('Review'),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-class _PromptCard extends StatelessWidget {
-  const _PromptCard({required this.prompt, this.onRetry});
+class _StagedAttachment {
+  const _StagedAttachment({
+    required this.id,
+    required this.path,
+    required this.name,
+    required this.mime,
+    required this.size,
+  });
 
-  final PromptRecord prompt;
-  final VoidCallback? onRetry;
+  final String id;
+  final String path;
+  final String name;
+  final String mime;
+  final int size;
+}
+
+class _StagedAttachmentChip extends StatelessWidget {
+  const _StagedAttachmentChip({required this.item, required this.onRemove});
+
+  final _StagedAttachment item;
+  final VoidCallback? onRemove;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final uncertain = prompt.status == PromptStatus.deliveryUncertain;
-    return Card(
-      key: Key('prompt-card-${prompt.id}'),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                PromptStatusBadge(prompt.status),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    formatRelative(prompt.updatedAt),
-                    textAlign: TextAlign.right,
-                    style: theme.textTheme.labelSmall
-                        ?.copyWith(color: scheme.onSurfaceVariant),
+    final palette = CrcPalette.of(context);
+    final isImage = item.mime.startsWith('image/');
+    return Container(
+      key: Key('staged-attachment-${item.id}'),
+      width: 190,
+      padding: const EdgeInsets.fromLTRB(8, 6, 4, 6),
+      decoration: BoxDecoration(
+        color: palette.surface2,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: palette.border),
+      ),
+      child: Row(
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: isImage
+                ? Image.file(
+                    File(item.path),
+                    width: 38,
+                    height: 38,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => SizedBox(
+                      width: 38,
+                      height: 38,
+                      child: Icon(Icons.image_outlined,
+                          size: 20, color: scheme.onSurfaceVariant),
+                    ),
+                  )
+                : SizedBox(
+                    width: 38,
+                    height: 38,
+                    child: Icon(Icons.description_outlined,
+                        size: 20, color: scheme.onSurfaceVariant),
                   ),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  item.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall
+                      ?.copyWith(fontWeight: FontWeight.w600),
+                ),
+                Text(
+                  _stagedSize(item.size),
+                  style: theme.textTheme.labelSmall
+                      ?.copyWith(color: scheme.onSurfaceVariant),
                 ),
               ],
             ),
-            const SizedBox(height: 6),
-            Text(
-              prompt.prompt,
-              maxLines: 4,
-              overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.bodySmall,
-            ),
-            if (prompt.error != null) ...[
-              const SizedBox(height: 6),
-              Text(
-                prompt.error!,
-                style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
-              ),
-            ],
-            if (prompt.detail != null && prompt.detail!.isNotEmpty) ...[
-              const SizedBox(height: 6),
-              Text(
-                prompt.detail!,
-                style: theme.textTheme.bodySmall
-                    ?.copyWith(color: scheme.onSurfaceVariant),
-              ),
-            ],
-            if (uncertain && onRetry != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                'Delivery is uncertain. Check the session before resending.',
-                style: theme.textTheme.bodySmall?.copyWith(color: scheme.tertiary),
-              ),
-            ],
-            if (onRetry != null) ...[
-              const SizedBox(height: 6),
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton.icon(
-                  key: Key('prompt-retry-${prompt.id}'),
-                  onPressed: onRetry,
-                  icon: const Icon(Icons.refresh, size: 16),
-                  label: Text(uncertain ? 'Resend as new prompt…' : 'Retry'),
-                ),
-              ),
-            ],
-          ],
-        ),
+          ),
+          IconButton(
+            key: Key('attachment-remove-${item.id}'),
+            tooltip: 'Remove attachment',
+            icon: const Icon(Icons.close, size: 16),
+            visualDensity: VisualDensity.compact,
+            onPressed: onRemove,
+          ),
+        ],
       ),
     );
   }
+}
+
+String _stagedSize(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
 }

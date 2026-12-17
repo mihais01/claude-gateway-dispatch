@@ -66,11 +66,27 @@ fn truncate_error(message: &str) -> String {
     message.chars().take(MAX_ERROR_CHARS).collect()
 }
 
+fn normalize_prompt_newlines(value: &str) -> String {
+    value.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Matches a stored prompt against the `UserPromptSubmit` hook text. Desktop
+/// composers may normalize newline/blank-line whitespace while keeping all
+/// non-whitespace content intact, so accept exact matches and token-equivalent
+/// matches.
+fn prompt_text_matches(stored: &str, delivered: &str) -> bool {
+    let stored = normalize_prompt_newlines(stored);
+    let delivered = normalize_prompt_newlines(delivered);
+    stored.trim() == delivered.trim() || stored.split_whitespace().eq(delivered.split_whitespace())
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct SubmitPromptBody {
     pub prompt: String,
     #[serde(default)]
     pub client_request_id: Option<String>,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
 }
 
 pub(crate) async fn submit_prompt(
@@ -79,7 +95,7 @@ pub(crate) async fn submit_prompt(
     Json(body): Json<SubmitPromptBody>,
 ) -> Response {
     let prompt_chars = body.prompt.chars().count();
-    if body.prompt.trim().is_empty() {
+    if body.prompt.trim().is_empty() && body.attachment_ids.is_empty() {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_prompt",
@@ -139,6 +155,45 @@ pub(crate) async fn submit_prompt(
     }
 
     let now = now_ms();
+    let attachments = if body.attachment_ids.is_empty() {
+        Vec::new()
+    } else {
+        match crate::attachments::load_attachments_for_prompt(
+            &state,
+            &session_id,
+            &body.attachment_ids,
+        )
+        .await
+        {
+            Ok(items) => items,
+            Err(error) => return error.response(),
+        }
+    };
+    let base_prompt = if body.prompt.trim().is_empty() {
+        "Please inspect the attached file(s).".to_string()
+    } else {
+        body.prompt.clone()
+    };
+    let final_prompt = if attachments.is_empty() {
+        base_prompt
+    } else {
+        format!(
+            "{}{}",
+            base_prompt,
+            crate::attachments::prompt_manifest(&attachments)
+        )
+    };
+    if final_prompt.chars().count() > MAX_PROMPT_CHARS {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "prompt_too_large",
+            "prompt plus attachment manifest exceeds the maximum supported length",
+        );
+    }
+    let attachment_info: Vec<AttachmentInfo> = attachments
+        .iter()
+        .map(|(info, _path)| info.clone())
+        .collect();
     let record = {
         let mut prompts = state.prompts.write().await;
         if let Some(request_id) = client_request_id.as_deref() {
@@ -156,7 +211,7 @@ pub(crate) async fn submit_prompt(
             id: Uuid::new_v4().to_string(),
             session_id: session_id.clone(),
             client_request_id: client_request_id.clone(),
-            prompt: body.prompt.clone(),
+            prompt: final_prompt,
             status: PromptStatus::Queued,
             created_at: now,
             updated_at: now,
@@ -165,6 +220,7 @@ pub(crate) async fn submit_prompt(
             claude_prompt_id: None,
             error: None,
             detail: None,
+            attachments: attachment_info,
         };
         prompts.insert(record.id.clone(), record.clone());
         record
@@ -193,11 +249,12 @@ pub(crate) async fn submit_prompt(
         .emit(
             &session_id,
             "PromptQueued",
-            format!("Queued prompt: {}", preview(&body.prompt, 120)),
+            format!("Queued prompt: {}", preview(&record.prompt, 120)),
             Some(json!({
                 "prompt_id": record.id,
                 "client_request_id": client_request_id,
                 "status": "QUEUED",
+                "attachment_count": record.attachments.len(),
             })),
         )
         .await;
@@ -499,7 +556,7 @@ pub(crate) async fn confirm_prompt_from_hook(
             .values_mut()
             .filter(|p| {
                 p.session_id == session_id
-                    && p.prompt.trim() == prompt_text.trim()
+                    && prompt_text_matches(&p.prompt, prompt_text)
                     && matches!(p.status, PromptStatus::Sending | PromptStatus::Submitted)
             })
             .collect();
@@ -575,5 +632,31 @@ pub(crate) async fn get_prompt(
             "prompt_not_found",
             "prompt not found",
         ),
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::prompt_text_matches;
+
+    #[test]
+    fn prompt_text_matches_normalizes_desktop_whitespace() {
+        let stored = "Please inspect the attached file(s).\n\nAttached files (local workstation paths):\n- photo.png (image/png, 12 bytes): C:\\work\\uploads\\id\n";
+        assert!(prompt_text_matches(stored, stored));
+        assert!(prompt_text_matches(stored, &stored.replace('\n', "\r\n")));
+        assert!(prompt_text_matches(stored, &stored.replace('\n', " ")));
+        assert!(prompt_text_matches(
+            stored,
+            &format!(
+                "  {}  ",
+                stored.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        ));
+        assert!(!prompt_text_matches(stored, ""));
+        assert!(!prompt_text_matches(
+            stored,
+            &stored.replace("photo.png", "other.png")
+        ));
+        assert!(!prompt_text_matches(stored, &stored[..stored.len() - 5]));
     }
 }

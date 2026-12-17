@@ -18,10 +18,17 @@ class DashboardTab extends StatefulWidget {
 }
 
 class _DashboardTabState extends State<DashboardTab> {
+  final _searchController = TextEditingController();
   _SessionFilter _filter = _SessionFilter.all;
 
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
   bool _matches(Session session) {
-    return switch (_filter) {
+    final stateMatches = switch (_filter) {
       _SessionFilter.all => true,
       _SessionFilter.running => session.state == SessionState.running,
       _SessionFilter.waiting => session.state.isWaiting,
@@ -31,6 +38,16 @@ class _DashboardTabState extends State<DashboardTab> {
           session.state == SessionState.interrupted ||
           session.state == SessionState.disconnected,
     };
+    if (!stateMatches) return false;
+    final query = _searchController.text.trim().toLowerCase();
+    if (query.isEmpty) return true;
+    return [
+      session.title,
+      session.project,
+      session.cwd,
+      session.id,
+      session.displayName,
+    ].any((value) => value.toLowerCase().contains(query));
   }
 
   @override
@@ -105,6 +122,28 @@ class _DashboardTabState extends State<DashboardTab> {
             ),
           ],
           const SizedBox(height: 16),
+          TextField(
+            key: const Key('session-search'),
+            controller: _searchController,
+            onChanged: (_) => setState(() {}),
+            textInputAction: TextInputAction.search,
+            decoration: InputDecoration(
+              hintText: 'Search sessions',
+              prefixIcon: const Icon(Icons.search),
+              suffixIcon: _searchController.text.isEmpty
+                  ? null
+                  : IconButton(
+                      key: const Key('session-search-clear'),
+                      tooltip: 'Clear search',
+                      icon: const Icon(Icons.close),
+                      onPressed: () {
+                        _searchController.clear();
+                        setState(() {});
+                      },
+                    ),
+            ),
+          ),
+          const SizedBox(height: 12),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(
@@ -141,10 +180,14 @@ class _DashboardTabState extends State<DashboardTab> {
                 icon: Icons.terminal_outlined,
                 title: controller.sessions.isEmpty
                     ? 'No sessions yet'
-                    : 'No sessions match this filter',
+                    : _searchController.text.trim().isNotEmpty
+                        ? 'No sessions match your search'
+                        : 'No sessions match this filter',
                 message: controller.sessions.isEmpty
                     ? 'Start a Claude Code session on the workstation with hooks active.'
-                    : null,
+                    : _searchController.text.trim().isNotEmpty
+                        ? 'Try a different name, project, path, or session ID.'
+                        : null,
               ),
             )
           else
@@ -227,6 +270,9 @@ class _SessionCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final showProject = session.title.isNotEmpty &&
+        session.project.isNotEmpty &&
+        session.project != session.title;
     return Card(
       key: Key('session-card-${session.id}'),
       child: InkWell(
@@ -242,7 +288,9 @@ class _SessionCard extends StatelessWidget {
                 children: [
                   Expanded(
                     child: Text(
-                      session.project.isEmpty ? 'unknown-project' : session.project,
+                      session.displayName,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.titleSmall
                           ?.copyWith(fontWeight: FontWeight.w700),
                     ),
@@ -251,9 +299,13 @@ class _SessionCard extends StatelessWidget {
                   SessionStateBadge(session.state),
                 ],
               ),
-              if (session.title.isNotEmpty) ...[
+              if (showProject) ...[
                 const SizedBox(height: 3),
-                Text(session.title, style: theme.textTheme.bodyMedium),
+                Text(
+                  session.project,
+                  style: theme.textTheme.bodySmall
+                      ?.copyWith(color: scheme.onSurfaceVariant),
+                ),
               ],
               if (session.cwd.isNotEmpty) ...[
                 const SizedBox(height: 3),

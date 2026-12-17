@@ -16,9 +16,12 @@ Reference templates: [config/default.toml](../config/default.toml) and [config/e
 | Data dir | `%LOCALAPPDATA%\claude-remote-control\data` | `$XDG_DATA_HOME/claude-remote-control` or `~/.local/share/claude-remote-control` |
 | Log dir | `%LOCALAPPDATA%\claude-remote-control\logs` | `$XDG_STATE_HOME/claude-remote-control/logs` or `~/.local/state/claude-remote-control/logs` |
 | Database | `<data dir>\claude-remote-control.sqlite3` | `<data dir>/claude-remote-control.sqlite3` |
+| Uploads dir | `<data dir>\uploads` | `<data dir>/uploads` |
 | Log file | `<log dir>\crc-backend.YYYY-MM-DD.log` (daily rolling) | same |
 
 The backend creates data/log directories as needed. Config file lookup order: `--config <path>`, then `CRC_CONFIG_PATH`, then `<config dir>/config.toml` if it exists. Unknown keys in the TOML file are rejected.
+
+The uploads directory is derived from `data_dir` (`<data_dir>/uploads`; no separate TOML key) and is created on first upload. Phone attachments are stored there as UUID-named blobs plus sidecar JSON metadata, sanitized filenames, 25 MiB per file, up to 5 attachment IDs per prompt, and a 7-day TTL removed by the periodic retention cleanup. Stored uploads are plaintext; do not point `data_dir` at a shared or untrusted location.
 
 ## TOML keys
 
@@ -97,14 +100,14 @@ Browser requests carrying an `Origin` header must match the request `Host` on bo
 ## Database and retention
 
 - SQLite schema is created by embedded migration SQL in `crates/backend/migrations/` applied through a `schema_migrations` table (no compile-time macros).
-- Tables: `schema_migrations`, `devices`, `pairing_challenges`, `sessions`, `events`, `interactions`, `prompts`, `audit_log`, `hook_dedupe`, `app_settings`, `session_notification_prefs`, `notification_outbox` (migration `0002_notifications.sql`).
+- Tables: `schema_migrations`, `devices`, `pairing_challenges`, `sessions`, `events`, `interactions`, `prompts`, `audit_log`, `hook_dedupe`, `app_settings`, `session_notification_prefs`, `notification_outbox` (migrations `0001_initial.sql`/`0002_notifications.sql`); `prompts.attachments_json` stores per-prompt attachment metadata (migration `0003_attachments.sql`).
 - Journal mode WAL, `synchronous=NORMAL`, `busy_timeout=5s`, up to 5 connections.
 - Recovery on startup:
   - pending interactions -> `EXPIRED` (audit `interaction.expired_on_recovery`);
   - non-terminal prompts (`QUEUED`/`SENDING`/`SUBMITTED`) -> `DELIVERY_UNCERTAIN` (audit `prompt.delivery_uncertain_on_recovery`); never auto-resent;
   - active sessions (`STARTING`/`RUNNING`/`WAITING_*`) -> `DISCONNECTED` (audit `session.disconnected_on_recovery`) until new hook activity;
   - persisted notification settings and per-session preferences are reloaded; unsent `PENDING` outbox rows are resumed (bounded attempts per row); recovery events may enqueue `interaction_expired`/`session_disconnected` notifications.
-- Expired pairing challenges are removed on startup and when new challenges are created. Hook dedupe keys older than 10 minutes and old notification outbox rows (bounded retention) are pruned.
+- Expired pairing challenges are removed on startup and when new challenges are created. Hook dedupe keys older than 10 minutes and old notification outbox rows (bounded retention) are pruned. Expired upload blobs/sidecars older than the 7-day TTL are removed by the periodic retention loop (and can be cleaned with `cleanup_expired_attachments` in tests/library use).
 
 ## Secrets
 

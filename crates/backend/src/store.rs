@@ -116,6 +116,11 @@ fn interaction_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Interaction, St
 }
 
 fn prompt_from_row(row: &sqlx::sqlite::SqliteRow) -> PromptRecord {
+    let attachments_json: String = row
+        .try_get("attachments_json")
+        .unwrap_or_else(|_| "[]".to_string());
+    let attachments: Vec<AttachmentInfo> =
+        serde_json::from_str(&attachments_json).unwrap_or_default();
     PromptRecord {
         id: row.get("id"),
         session_id: row.get("session_id"),
@@ -129,11 +134,13 @@ fn prompt_from_row(row: &sqlx::sqlite::SqliteRow) -> PromptRecord {
         claude_prompt_id: row.get("claude_prompt_id"),
         error: row.get("error"),
         detail: row.get("detail"),
+        attachments,
     }
 }
 
 const MIGRATION_V1: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_V2: &str = include_str!("../migrations/0002_notifications.sql");
+const MIGRATION_V3: &str = include_str!("../migrations/0003_attachments.sql");
 
 async fn run_migrations(pool: &SqlitePool) -> Result<(), String> {
     sqlx::query(
@@ -142,7 +149,7 @@ async fn run_migrations(pool: &SqlitePool) -> Result<(), String> {
     .execute(pool)
     .await
     .map_err(|e| map_err("create schema_migrations", e))?;
-    let migrations: [(i64, &str); 2] = [(1, MIGRATION_V1), (2, MIGRATION_V2)];
+    let migrations: [(i64, &str); 3] = [(1, MIGRATION_V1), (2, MIGRATION_V2), (3, MIGRATION_V3)];
     for (version, sql) in migrations {
         let applied: Option<i64> =
             sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version = ?")
@@ -310,7 +317,7 @@ impl SqliteStore {
 
         let prompt_rows = sqlx::query(
             "SELECT id, session_id, client_request_id, prompt, status, created_at, updated_at, \
-             submitted_at, confirmed_at, claude_prompt_id, error, detail FROM prompts \
+             submitted_at, confirmed_at, claude_prompt_id, error, detail, attachments_json FROM prompts \
              ORDER BY created_at DESC LIMIT 1000",
         )
         .fetch_all(&self.pool)
@@ -417,6 +424,17 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub async fn update_session_title(&self, session_id: &str, title: &str) -> Result<(), String> {
+        sqlx::query("UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?")
+            .bind(title)
+            .bind(crate::state::now_ms() as i64)
+            .bind(session_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| map_err("update session title", e))?;
+        Ok(())
+    }
+
     pub async fn insert_event(&self, event: &Event) -> Result<(), String> {
         let detail = match &event.detail {
             Some(value) => Some(
@@ -510,14 +528,33 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub async fn update_pending_interaction_title(
+        &self,
+        interaction_id: &str,
+        title: &str,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE interactions SET session_title = ? WHERE id = ? AND status = 'PENDING'",
+        )
+        .bind(title)
+        .bind(interaction_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_err("update pending interaction title", e))?;
+        Ok(())
+    }
+
     pub async fn save_prompt(&self, prompt: &PromptRecord) -> Result<(), String> {
+        let attachments_json = serde_json::to_string(&prompt.attachments)
+            .map_err(|e| map_err("serialize prompt attachments", e))?;
         sqlx::query(
             "INSERT INTO prompts (id, session_id, client_request_id, prompt, status, created_at, \
-             updated_at, submitted_at, confirmed_at, claude_prompt_id, error, detail) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             updated_at, submitted_at, confirmed_at, claude_prompt_id, error, detail, attachments_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at, \
              submitted_at=excluded.submitted_at, confirmed_at=excluded.confirmed_at, \
-             claude_prompt_id=excluded.claude_prompt_id, error=excluded.error, detail=excluded.detail",
+             claude_prompt_id=excluded.claude_prompt_id, error=excluded.error, detail=excluded.detail, \
+             attachments_json=excluded.attachments_json",
         )
         .bind(&prompt.id)
         .bind(&prompt.session_id)
@@ -531,6 +568,7 @@ impl SqliteStore {
         .bind(&prompt.claude_prompt_id)
         .bind(&prompt.error)
         .bind(&prompt.detail)
+        .bind(attachments_json)
         .execute(&self.pool)
         .await
         .map_err(|e| map_err("save prompt", e))?;

@@ -263,7 +263,10 @@ pub fn resolve_config(file: FileConfig, env: EnvLookup<'_>) -> Result<EffectiveC
         notification_retry_base_ms: env_parsed(env, "CRC_NOTIFICATION_RETRY_BASE_MS")?
             .or(file.notification_retry_base_ms)
             .unwrap_or(defaults.notification_retry_base_ms),
+        uploads_dir: None,
     };
+    let mut config = config;
+    config.uploads_dir = Some(data_dir.join("uploads"));
     if config.notification_quiet_hours_start_minutes > 1439
         || config.notification_quiet_hours_end_minutes > 1439
     {
