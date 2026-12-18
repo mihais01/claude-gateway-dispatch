@@ -1,7 +1,8 @@
 //! Tests for the external UI automation adapter protocol (`CommandPromptSubmitter`).
 
 use crc_backend::{
-    CommandPromptSubmitter, PromptSubmissionRequest, PromptSubmitOutcome, PromptSubmitter,
+    ArchiveSessionRequest, CommandPromptSubmitter, CreateSessionRequest, PromptSubmissionRequest,
+    PromptSubmitOutcome, PromptSubmitter,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -202,5 +203,59 @@ exit /b 3"#,
         .unwrap();
     assert!(matches!(outcome, PromptSubmitOutcome::Uncertain { .. }));
     assert!(started.elapsed() < Duration::from_secs(3));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn invokes_projects_create_and_archive_commands() {
+    let dir = setup_dir();
+    let projects = write_cmd(
+        &dir,
+        "projects.cmd",
+        r#"echo {"status":"ok","projects":["alpha","beta"]}"#,
+    );
+    let list = CommandPromptSubmitter::new(projects, Duration::from_secs(5))
+        .list_projects()
+        .await
+        .unwrap();
+    assert_eq!(list, vec!["alpha".to_string(), "beta".to_string()]);
+
+    let args_file = dir.join("args.txt");
+    let create = write_cmd(
+        &dir,
+        "create.cmd",
+        &format!(
+            r#"echo %* > "{}"
+echo {{"status":"submitted","detail":"created"}}"#,
+            args_file.display()
+        ),
+    );
+    let outcome = CommandPromptSubmitter::new(create, Duration::from_secs(5))
+        .create_session(CreateSessionRequest {
+            project: "alpha".to_string(),
+            prompt: "Build it".to_string(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, PromptSubmitOutcome::Submitted { .. }));
+    let args = fs::read_to_string(&args_file).unwrap();
+    assert!(args.contains("create-session --project alpha"));
+
+    let archived = write_cmd(
+        &dir,
+        "archive.cmd",
+        r#"echo {"status":"archived","detail":"removed"}"#,
+    );
+    let outcome = CommandPromptSubmitter::new(archived, Duration::from_secs(5))
+        .archive_session(ArchiveSessionRequest {
+            session_id: "session-1".to_string(),
+            project: "alpha".to_string(),
+            session_title: "Demo".to_string(),
+            transcript_path: String::new(),
+            cwd: String::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, PromptSubmitOutcome::Submitted { .. }));
     let _ = fs::remove_dir_all(&dir);
 }

@@ -36,12 +36,53 @@ pub enum PromptSubmitOutcome {
     Uncertain { detail: String },
 }
 
+#[derive(Debug, Clone)]
+pub struct CreateSessionRequest {
+    pub project: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchiveSessionRequest {
+    pub session_id: String,
+    pub project: String,
+    pub session_title: String,
+    pub transcript_path: String,
+    pub cwd: String,
+}
+
 /// Abstraction over the mechanism that actually delivers text into Claude Desktop.
 pub trait PromptSubmitter: Send + Sync {
     fn submit<'a>(
         &'a self,
         request: PromptSubmissionRequest,
     ) -> Pin<Box<dyn Future<Output = Result<PromptSubmitOutcome, String>> + Send + 'a>>;
+
+    fn list_projects<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+        Box::pin(async {
+            Err("prompt automation adapter is not configured (set CRC_UIA_COMMAND)".to_string())
+        })
+    }
+
+    fn create_session<'a>(
+        &'a self,
+        _request: CreateSessionRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<PromptSubmitOutcome, String>> + Send + 'a>> {
+        Box::pin(async {
+            Err("prompt automation adapter is not configured (set CRC_UIA_COMMAND)".to_string())
+        })
+    }
+
+    fn archive_session<'a>(
+        &'a self,
+        _request: ArchiveSessionRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<PromptSubmitOutcome, String>> + Send + 'a>> {
+        Box::pin(async {
+            Err("prompt automation adapter is not configured (set CRC_UIA_COMMAND)".to_string())
+        })
+    }
 }
 
 /// Default submitter when no UI automation adapter is configured.
@@ -74,7 +115,7 @@ fn normalize_prompt_newlines(value: &str) -> String {
 /// composers may normalize newline/blank-line whitespace while keeping all
 /// non-whitespace content intact, so accept exact matches and token-equivalent
 /// matches.
-fn prompt_text_matches(stored: &str, delivered: &str) -> bool {
+pub(crate) fn prompt_text_matches(stored: &str, delivered: &str) -> bool {
     let stored = normalize_prompt_newlines(stored);
     let delivered = normalize_prompt_newlines(delivered);
     stored.trim() == delivered.trim() || stored.split_whitespace().eq(delivered.split_whitespace())

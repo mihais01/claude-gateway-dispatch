@@ -246,7 +246,16 @@
 
   <div class="grid" style="margin-top:16px">
     <section class="panel">
-      <div class="panel-head"><h2>Sessions</h2><input id="session-search" class="search-input" type="search" placeholder="Search sessions" autocomplete="off"><span id="sessions-count"></span></div>
+      <div class="panel-head"><h2>Sessions</h2><input id="session-search" class="search-input" type="search" placeholder="Search sessions" autocomplete="off"><span id="sessions-count"></span><button id="new-session-btn" class="btn small primary" type="button">New session</button></div>
+      <div id="new-session-form" class="pair-box" hidden style="margin-bottom:12px">
+        <select id="new-session-project" class="search-input"></select>
+        <textarea id="new-session-prompt" rows="3" placeholder="First prompt for the new session…" style="width:100%;margin-top:6px"></textarea>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button id="new-session-submit" class="btn primary" type="button">Create session</button>
+          <button id="new-session-cancel" class="btn" type="button">Cancel</button>
+        </div>
+        <div id="new-session-error" class="inline-error"></div>
+      </div>
       <div id="sessions"></div>
     </section>
     <section class="panel">
@@ -453,6 +462,35 @@
     el.innerHTML = pending.map((i) => {
       const busy = state.busy.has("respond:" + i.id);
       const err = state.errors["respond:" + i.id];
+      const meta = `<div class="meta">
+          <span>session ${esc(String(i.session_id).slice(0, 8))}</span>
+          <span>request ${esc(String(i.id).slice(0, 8))}</span>
+          <span data-expiry="${esc(i.expires_at)}">${esc(fmtRemaining(i.expires_at))}</span>
+        </div>`;
+      if (i.kind === "plan") {
+        const input = i.tool_input && typeof i.tool_input === "object" ? i.tool_input : {};
+        const plan = typeof input.plan === "string" && input.plan.trim() ? input.plan : (i.summary || "");
+        const planFile = input.planFilePath || input.plan_file_path || input.path || "";
+        return `<article class="interaction" data-interaction="${esc(i.id)}">
+          <div class="ihead">
+            <span class="tool">ExitPlanMode</span>
+            <span class="where">${esc(i.project)} · ${esc(i.session_title)}</span>
+            <span class="badge pending">PLAN READY</span>
+          </div>
+          <div class="summary">Plan for approval</div>
+          ${planFile ? `<div class="hint">Plan file: ${esc(String(planFile))}</div>` : ""}
+          <pre>${esc(plan)}</pre>
+          ${meta}
+          <textarea data-message-for="${esc(i.id)}" placeholder="Feedback to revise the plan (required for Revise; optional for Reject)"></textarea>
+          <div class="actions">
+            <button class="btn primary" type="button" data-action="approve" data-id="${esc(i.id)}" ${busy ? "disabled" : ""}>Approve plan</button>
+            <button class="btn" type="button" data-action="revise" data-id="${esc(i.id)}" ${busy ? "disabled" : ""}>Revise plan</button>
+            <button class="btn danger" type="button" data-action="reject" data-id="${esc(i.id)}" ${busy ? "disabled" : ""}>Reject plan</button>
+            <span class="hint">Approval applies only to this plan.</span>
+          </div>
+          ${err ? `<div class="inline-error">${esc(err)}</div>` : ""}
+        </article>`;
+      }
       let operation = "";
       if (i.tool_input && typeof i.tool_input === "object") {
         if (typeof i.tool_input.command === "string") {
@@ -475,11 +513,7 @@
         <div class="summary">${esc(i.summary)}</div>
         <pre>${esc(operation)}</pre>
         ${extra}
-        <div class="meta">
-          <span>session ${esc(String(i.session_id).slice(0, 8))}</span>
-          <span>request ${esc(String(i.id).slice(0, 8))}</span>
-          <span data-expiry="${esc(i.expires_at)}">${esc(fmtRemaining(i.expires_at))}</span>
-        </div>
+        ${meta}
         <textarea data-message-for="${esc(i.id)}" placeholder="Optional explanation when rejecting (not sent on approve)"></textarea>
         <div class="actions">
           <button class="btn primary" type="button" data-action="approve" data-id="${esc(i.id)}" ${busy ? "disabled" : ""}>Approve once</button>
@@ -574,7 +608,7 @@
         <div class="title">${esc(s.title || "")}</div>
         <div class="cwd">${esc(s.cwd || "")}</div>
         ${pendingHtml}${tool}${prompt}${reply}
-        <div class="meta"><span>session ${esc(String(s.id).slice(0, 8))}</span><span title="${esc(absTime(s.last_activity))}">active ${esc(fmtTime(s.last_activity))}</span></div>
+        <div class="meta"><span>session ${esc(String(s.id).slice(0, 8))}</span><span title="${esc(absTime(s.last_activity))}">active ${esc(fmtTime(s.last_activity))}</span><button class="btn small danger" type="button" data-archive-session="${esc(s.id)}" data-session-title="${esc(s.title || s.project || s.id)}">Archive</button></div>
         <div class="composer">
           <textarea data-draft-for="${esc(s.id)}" rows="2" placeholder="Send a prompt to this session…">${esc(draft)}</textarea>
           <div class="actions">
@@ -664,13 +698,93 @@
     }
   }
 
+  async function openNewSession() {
+    const form = $("new-session-form");
+    const select = $("new-session-project");
+    $("new-session-error").textContent = "";
+    $("new-session-prompt").value = "";
+    select.innerHTML = "";
+    form.hidden = false;
+    try {
+      const res = await api("/api/v1/projects");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        $("new-session-error").textContent = data.message || ("Could not load projects (" + res.status + ")");
+        return;
+      }
+      const projects = Array.isArray(data.projects) ? data.projects : [];
+      if (!projects.length) {
+        $("new-session-error").textContent = "No Claude Desktop projects were found.";
+        return;
+      }
+      select.innerHTML = projects.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("");
+    } catch (_) {
+      $("new-session-error").textContent = "Could not load Claude Desktop projects.";
+    }
+  }
+
+  async function createSession() {
+    const project = $("new-session-project").value;
+    const prompt = $("new-session-prompt").value.trim();
+    const error = $("new-session-error");
+    if (!project) { error.textContent = "Choose a project."; return; }
+    if (!prompt) { error.textContent = "Enter a first prompt."; return; }
+    if (state.busy.has("create-session")) return;
+    const requestId = (window.crypto && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : "c-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+    state.busy.add("create-session");
+    $("new-session-submit").disabled = true;
+    error.textContent = "";
+    try {
+      const res = await api("/api/v1/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ project: project, prompt: prompt, client_request_id: requestId })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        error.textContent = data.message || ("Create failed (" + res.status + ")");
+        return;
+      }
+      if (data.status === "pending") {
+        error.textContent = "Session creation submitted; it will appear when hooks report it.";
+      } else {
+        $("new-session-form").hidden = true;
+      }
+      await refreshAll();
+    } catch (_) {
+      error.textContent = "Network error; session creation was not confirmed.";
+    } finally {
+      state.busy.delete("create-session");
+      $("new-session-submit").disabled = false;
+    }
+  }
+
+  async function archiveSession(id, title) {
+    if (!window.confirm('Archive "' + title + '" in Claude Desktop?')) return;
+    try {
+      const res = await api("/api/v1/sessions/" + encodeURIComponent(id) + "/archive", { method: "POST" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        window.alert(data.message || ("Archive failed (" + res.status + ")"));
+        return;
+      }
+      state.sessions = state.sessions.filter((s) => s.id !== id);
+      renderSessions();
+      await refreshAll();
+    } catch (_) {
+      window.alert("Network error; archive was not confirmed.");
+    }
+  }
+
   async function respondInteraction(id, action) {
     const key = "respond:" + id;
     if (state.busy.has(key)) return;
     const inter = state.interactions.find(i => i.id === id);
     if (!inter) return;
     let payload = { action: action, session_id: inter.session_id };
-    if (action === "reject") {
+    if (action === "reject" || action === "revise") {
       const ta = document.querySelector(`textarea[data-message-for="${cssEscape(id)}"]`);
       payload.message = ta ? ta.value : "";
     }
@@ -731,6 +845,11 @@
     if (sendBtn) { sendPrompt(sendBtn.dataset.sendFor); return; }
     const respondBtn = target.closest("button[data-action][data-id]");
     if (respondBtn) { respondInteraction(respondBtn.dataset.id, respondBtn.dataset.action); return; }
+    const archiveBtn = target.closest("button[data-archive-session]");
+    if (archiveBtn) { archiveSession(archiveBtn.dataset.archiveSession, archiveBtn.dataset.sessionTitle || ""); return; }
+    if (target.id === "new-session-btn") { openNewSession(); return; }
+    if (target.id === "new-session-submit") { createSession(); return; }
+    if (target.id === "new-session-cancel") { $("new-session-form").hidden = true; return; }
     const revokeBtn = target.closest("button[data-revoke-device]");
     if (revokeBtn) { revokeDevice(revokeBtn.dataset.revokeDevice, revokeBtn.dataset.deviceName); return; }
     if (target.id === "create-code-btn") { createPairingCode(); return; }
@@ -809,7 +928,7 @@
         if (ev.kind.startsWith("Prompt") || ev.kind === "PromptSubmitted" || ev.kind === "AssistantTurnCompleted") {
           scheduleRefresh(ev.session_id);
         }
-        if (ev.kind.startsWith("Permission") || ev.kind.startsWith("Interaction") || ev.kind.startsWith("Prompt")) {
+        if (ev.kind.startsWith("Permission") || ev.kind.startsWith("Interaction") || ev.kind.startsWith("Prompt") || ev.kind === "SessionArchived") {
           scheduleRefresh();
         }
       } catch (_) {}

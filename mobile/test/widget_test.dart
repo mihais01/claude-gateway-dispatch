@@ -1193,12 +1193,48 @@ void main() {
     await flush(tester);
     expect(find.text('Plan for approval'), findsOneWidget);
     expect(find.text('Approve plan'), findsOneWidget);
+    expect(find.text('Revise plan'), findsOneWidget);
     expect(find.text('Reject plan'), findsOneWidget);
     expect(find.text('Plan file'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('permission-approve-btn')));
     await flush(tester);
     expect(backend.respondBodies.last['action'], 'approve');
+    expect(backend.respondBodies.last['session_id'], 'session-1');
+    await closeApp(tester, env.controller);
+  });
+
+  testWidgets('plan approval revises with required feedback', (tester) async {
+    final interaction = makeInteraction(
+      id: 'plan-revise',
+      kind: 'plan',
+      toolName: 'ExitPlanMode',
+      summary: 'ExitPlanMode: # Mock plan',
+      toolInput: {'plan': '# Mock plan'},
+    );
+    final backend = FakeBackend()
+      ..sessions = [makeSession(id: 'session-1')]
+      ..interactions = [interaction];
+    final env = await createReadyEnv(backend: backend);
+    await pumpApp(tester, env.controller);
+    await tester.tap(find.text('Approvals'));
+    await flush(tester);
+    await tester.tap(find.byKey(const Key('review-plan-revise')));
+    await flush(tester);
+
+    await tester.tap(find.byKey(const Key('plan-revise-btn')));
+    await flush(tester);
+    expect(find.text('Enter feedback to revise the plan.'), findsOneWidget);
+    expect(backend.respondBodies, isEmpty);
+
+    await tester.enterText(
+      find.byKey(const Key('plan-feedback-message')),
+      'Add verification steps',
+    );
+    await tester.tap(find.byKey(const Key('plan-revise-btn')));
+    await flush(tester);
+    expect(backend.respondBodies.last['action'], 'revise');
+    expect(backend.respondBodies.last['message'], 'Add verification steps');
     expect(backend.respondBodies.last['session_id'], 'session-1');
     await closeApp(tester, env.controller);
   });
@@ -1581,5 +1617,181 @@ void main() {
     await flush(tester);
     expect(env2.controller.conversationFor('session-1').items, hasLength(60));
     await closeApp(tester, env2.controller);
+  });
+
+  testWidgets('long-press text selection survives polling and controller rebuilds', (tester) async {
+    final backend = FakeBackend()
+      ..sessions = [makeSession(id: 'session-1')]
+      ..conversations['session-1'] = [
+        makeAssistantMessage(
+          'assistant:m1',
+          const [
+            ConversationBlock(
+              type: 'text',
+              text: 'Copy this important message please',
+            ),
+          ],
+          messageId: 'm1',
+        ),
+      ];
+    final env = await createReadyEnv(backend: backend);
+    await pumpApp(tester, env.controller);
+    await tester.tap(find.byKey(const Key('session-card-session-1')));
+    await flush(tester);
+
+    final message = find.byKey(const Key('conversation-message-assistant:m1:block:0'));
+    final editable = find.descendant(
+      of: message,
+      matching: find.byType(EditableText),
+    );
+    expect(editable, findsOneWidget);
+    await tester.longPress(find.textContaining('Copy this important'));
+    await tester.pump();
+    final toolbar = find.byWidgetPredicate(
+      (widget) => widget.runtimeType.toString().contains('TextSelectionToolbar'),
+    );
+    final initial = tester.state<EditableTextState>(editable);
+    expect(initial.textEditingValue.selection.isCollapsed, isFalse);
+    expect(toolbar, findsWidgets);
+
+    await env.controller.refreshConversationDelta('session-1');
+    await flush(tester);
+    var current = tester.state<EditableTextState>(editable);
+    expect(identical(initial, current), isTrue);
+    expect(current.textEditingValue.selection.isCollapsed, isFalse);
+    expect(current.widget.focusNode.hasFocus, isTrue);
+    expect(toolbar, findsWidgets);
+
+    await env.controller.refreshSessions();
+    await flush(tester);
+    current = tester.state<EditableTextState>(editable);
+    expect(identical(initial, current), isTrue);
+    expect(current.textEditingValue.selection.isCollapsed, isFalse);
+    expect(current.widget.focusNode.hasFocus, isTrue);
+    expect(toolbar, findsWidgets);
+
+    env.realtime.emitEvent(
+      EventRecord(
+        seq: 1,
+        tsMs: 1000,
+        sessionId: 'session-1',
+        kind: 'SessionStarted',
+        summary: 'session started',
+        detail: null,
+      ),
+    );
+    await flush(tester, 400);
+    current = tester.state<EditableTextState>(editable);
+    expect(identical(initial, current), isTrue);
+    expect(current.textEditingValue.selection.isCollapsed, isFalse);
+    expect(current.widget.focusNode.hasFocus, isTrue);
+    expect(toolbar, findsWidgets);
+
+    backend.conversations['session-1']!.add(
+      makeUserMessage(
+        'user:u2',
+        'New message arrives while selecting',
+        tsMs: DateTime.now().millisecondsSinceEpoch + 1000,
+      ),
+    );
+    env.realtime.emitEvent(
+      EventRecord(
+        seq: 2,
+        tsMs: 2000,
+        sessionId: 'session-1',
+        kind: 'AssistantTurnCompleted',
+        summary: 'turn completed',
+        detail: null,
+      ),
+    );
+    await flush(tester, 500);
+    current = tester.state<EditableTextState>(editable);
+    expect(identical(initial, current), isTrue);
+    expect(current.textEditingValue.selection.isCollapsed, isFalse);
+    expect(current.widget.focusNode.hasFocus, isTrue);
+    expect(toolbar, findsWidgets);
+
+    await closeApp(tester, env.controller);
+  });
+
+  testWidgets('new session dialog lists projects and creates a session', (tester) async {
+    final backend = FakeBackend()
+      ..sessions = [makeSession(id: 'session-1')]
+      ..projects = ['alpha', 'beta'];
+    final env = await createReadyEnv(backend: backend);
+    await pumpApp(tester, env.controller);
+    await tester.tap(find.byKey(const Key('new-session-btn')));
+    await flush(tester);
+    expect(find.byKey(const Key('new-session-sheet')), findsOneWidget);
+    expect(find.text('alpha'), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const Key('new-session-prompt')),
+      'Start the new task',
+    );
+    await tester.tap(find.byKey(const Key('new-session-submit')));
+    await flush(tester);
+    expect(backend.createSessionCalls, 1);
+    expect(backend.createSessionBodies.last['project'], 'alpha');
+    expect(backend.createSessionBodies.last['prompt'], 'Start the new task');
+    expect(backend.createSessionBodies.last['client_request_id'], isNotEmpty);
+    expect(env.controller.sessionById('session-new'), isNotNull);
+    await closeApp(tester, env.controller);
+  });
+
+  testWidgets('new session pending response shows message', (tester) async {
+    final backend = FakeBackend()
+      ..sessions = [makeSession(id: 'session-1')]
+      ..projects = ['alpha']
+      ..createSessionPending = true;
+    final env = await createReadyEnv(backend: backend);
+    await pumpApp(tester, env.controller);
+    await tester.tap(find.byKey(const Key('new-session-btn')));
+    await flush(tester);
+    await tester.enterText(
+      find.byKey(const Key('new-session-prompt')),
+      'Start later',
+    );
+    await tester.tap(find.byKey(const Key('new-session-submit')));
+    await flush(tester);
+    expect(find.text('awaiting hooks'), findsOneWidget);
+    await closeApp(tester, env.controller);
+  });
+
+  testWidgets('session archive confirms and removes session', (tester) async {
+    final backend = FakeBackend()
+      ..sessions = [makeSession(id: 'session-1', title: 'Archive me')];
+    final env = await createReadyEnv(backend: backend);
+    await pumpApp(tester, env.controller);
+    await tester.tap(find.byKey(const Key('session-card-session-1')));
+    await flush(tester);
+    await tester.tap(find.byKey(const Key('session-archive-btn')));
+    await flush(tester);
+    expect(find.text('Archive session?'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('archive-confirm')));
+    await flush(tester);
+    expect(backend.archiveCalls, 1);
+    expect(env.controller.sessionById('session-1'), isNull);
+    await closeApp(tester, env.controller);
+  });
+
+  testWidgets('SessionArchived event removes session locally', (tester) async {
+    final backend = FakeBackend()
+      ..sessions = [makeSession(id: 'session-1', title: 'Archived elsewhere')];
+    final env = await createReadyEnv(backend: backend);
+    await pumpApp(tester, env.controller);
+    backend.sessions.clear();
+    env.realtime.emitEvent(
+      EventRecord(
+        seq: 1,
+        tsMs: 1000,
+        sessionId: 'session-1',
+        kind: 'SessionArchived',
+        summary: 'Session archived',
+        detail: null,
+      ),
+    );
+    await flush(tester, 250);
+    expect(env.controller.sessionById('session-1'), isNull);
+    await closeApp(tester, env.controller);
   });
 }

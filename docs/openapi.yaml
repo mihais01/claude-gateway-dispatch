@@ -202,6 +202,92 @@ paths:
                     format: int64
         "401":
           $ref: "#/components/responses/Unauthorized"
+    post:
+      tags: [Sessions]
+      summary: Create a new Claude Desktop session in an existing project
+      description: Creates a new session through Claude Desktop UI automation, submits the initial prompt, and correlates the new session from hooks. Returns 201 when correlated, 202 when the helper result is uncertain or hooks do not report the session within the confirmation window (never auto-retry).
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [project, prompt]
+              properties:
+                project:
+                  type: string
+                prompt:
+                  type: string
+                client_request_id:
+                  type: string
+                  nullable: true
+      responses:
+        "201":
+          description: Session created and correlated
+        "202":
+          description: Session creation requested; awaiting hooks
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "502":
+          description: UI automation failed
+  /api/v1/projects:
+    get:
+      tags: [Sessions]
+      summary: List Claude Desktop projects available for new sessions
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Project names
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [projects]
+                properties:
+                  projects:
+                    type: array
+                    items:
+                      type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          description: UI automation unavailable
+  /api/v1/sessions/{id}/archive:
+    post:
+      tags: [Sessions]
+      summary: Archive a session in Claude Desktop
+      description: Archives the session through Claude Desktop UI automation, marks it archived, persists it, and emits SessionArchived. Idempotent when already archived.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      responses:
+        "200":
+          description: Session archived
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, session]
+                properties:
+                  status:
+                    type: string
+                  session:
+                    $ref: "#/components/schemas/Session"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          description: UI automation failed
   /api/v1/sessions/{id}:
     get:
       tags: [Sessions]
@@ -536,7 +622,7 @@ paths:
     post:
       tags: [Interactions]
       summary: Resolve a pending permission, question, or plan interaction
-      description: Bound to the exact session and interaction ID. Duplicate responses return 409; expired interactions return 410. Permission approval returns only decision.behavior="allow" (no persistent permission updates). Question interactions require action=answer with an answers object keyed by question text; plan interactions use approve/reject and echo the original plan input on approval. Answers/messages are rejected on incompatible interaction kinds.
+      description: Bound to the exact session and interaction ID. Duplicate responses return 409; expired interactions return 410. Permission approval returns only decision.behavior="allow" (no persistent permission updates). Question interactions require action=answer with an answers object keyed by question text; plan interactions use approve/reject/revise and echo the original plan input on approval. Revise requires non-empty feedback and returns deny with that reason so Claude can revise the plan. Answers/messages are rejected on incompatible interaction kinds.
       security:
         - bearerAuth: []
         - cookieAuth: []
@@ -1294,13 +1380,13 @@ components:
       properties:
         action:
           type: string
-          enum: [approve, reject, answer]
-          description: approve/reject for permission and plan interactions; answer for question interactions.
+          enum: [approve, reject, revise, answer]
+          description: approve/reject for permission and plan interactions; revise for plan interactions (requires feedback); answer for question interactions.
         session_id:
           type: string
         message:
           type: string
-          description: Optional reject explanation (not allowed for approve or answer).
+          description: Optional reject explanation; required feedback for revise (not allowed for approve or answer).
         answers:
           type: object
           additionalProperties:

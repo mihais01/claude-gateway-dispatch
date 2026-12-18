@@ -445,11 +445,11 @@ pub(crate) async fn respond_interaction(
     Json(body): Json<RespondBody>,
 ) -> Response {
     let action = body.action.trim().to_ascii_lowercase();
-    if !matches!(action.as_str(), "approve" | "reject" | "answer") {
+    if !matches!(action.as_str(), "approve" | "reject" | "revise" | "answer") {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_action",
-            "action must be approve, reject, or answer",
+            "action must be approve, reject, revise, or answer",
         );
     }
     let message = match normalize_reject_message(body.message) {
@@ -512,14 +512,26 @@ pub(crate) async fn respond_interaction(
                 let status = match action.as_str() {
                     "approve" => InteractionStatus::Approved,
                     "reject" => InteractionStatus::Rejected,
+                    "revise" if interaction.kind == "plan" => InteractionStatus::Rejected,
                     _ => {
                         return error_response(
                             StatusCode::BAD_REQUEST,
                             "invalid_action",
-                            "action must be approve or reject for this interaction",
+                            if interaction.kind == "plan" {
+                                "action must be approve, reject, or revise for this interaction"
+                            } else {
+                                "action must be approve or reject for this interaction"
+                            },
                         )
                     }
                 };
+                if action == "revise" && message.is_none() {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "missing_message",
+                        "revise requires feedback",
+                    );
+                }
                 if status == InteractionStatus::Approved && message.is_some() {
                     return error_response(
                         StatusCode::BAD_REQUEST,
@@ -650,6 +662,7 @@ pub(crate) async fn respond_interaction(
     let outcome = match (updated.kind.as_str(), updated.status) {
         ("question", InteractionStatus::Approved) => "answered",
         (_, InteractionStatus::Approved) => "approved",
+        ("plan", InteractionStatus::Rejected) if action == "revise" => "revised",
         _ => "rejected",
     };
     if let Err(error) = state.save_interaction(&updated).await {

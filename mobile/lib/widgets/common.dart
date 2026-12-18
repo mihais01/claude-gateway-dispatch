@@ -309,11 +309,20 @@ class _CountdownTextState extends State<CountdownText> {
   }
 }
 
-class MarkdownText extends StatelessWidget {
+class MarkdownText extends StatefulWidget {
   const MarkdownText(this.data, {super.key, this.selectable = true});
 
   final String data;
   final bool selectable;
+
+  @override
+  State<MarkdownText> createState() => _MarkdownTextState();
+}
+
+class _MarkdownTextState extends State<MarkdownText> {
+  Brightness? _styleBrightness;
+  MarkdownStyleSheet? _styleSheet;
+  CodeSyntaxHighlighter? _highlighter;
 
   Future<void> _openLink(BuildContext context, String? href) async {
     final value = href?.trim() ?? '';
@@ -338,10 +347,8 @@ class MarkdownText extends StatelessWidget {
     messenger.showSnackBar(SnackBar(content: Text(message)));
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final palette = CrcPalette.of(context);
+  void _ensureStyle(BuildContext context, ThemeData theme, CrcPalette palette) {
+    if (_styleSheet != null && _styleBrightness == theme.brightness) return;
     final baseStyle = theme.textTheme.bodyMedium ?? const TextStyle();
     final codeStyle = baseStyle.copyWith(
       fontFamily: 'monospace',
@@ -351,34 +358,43 @@ class MarkdownText extends StatelessWidget {
           ? const Color(0xFFABB2BF)
           : const Color(0xFF383A42),
     );
-    final highlighter = CodeSyntaxHighlighter(
+    _highlighter = CodeSyntaxHighlighter(
       baseStyle: codeStyle,
       theme: theme.brightness == Brightness.dark
           ? atomOneDarkTheme
           : atomOneLightTheme,
     );
-    return MarkdownBody(
-      data: data,
-      selectable: selectable,
-      syntaxHighlighter: highlighter,
-      onTapLink: (_, href, _) => unawaited(_openLink(context, href)),
-      styleSheet: MarkdownStyleSheet.fromTheme(theme).copyWith(
-        p: baseStyle,
-        a: baseStyle.copyWith(
-          color: palette.accent,
-          decoration: TextDecoration.underline,
-          decorationColor: palette.accent,
-        ),
-        code: codeStyle,
-        codeblockDecoration: BoxDecoration(
-          color: theme.colorScheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(10),
-        ),
-        blockquoteDecoration: BoxDecoration(
-          color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-          borderRadius: BorderRadius.circular(8),
-        ),
+    _styleSheet = MarkdownStyleSheet.fromTheme(theme).copyWith(
+      p: baseStyle,
+      a: baseStyle.copyWith(
+        color: palette.accent,
+        decoration: TextDecoration.underline,
+        decorationColor: palette.accent,
       ),
+      code: codeStyle,
+      codeblockDecoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      blockquoteDecoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
+        borderRadius: BorderRadius.circular(8),
+      ),
+    );
+    _styleBrightness = theme.brightness;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final palette = CrcPalette.of(context);
+    _ensureStyle(context, theme, palette);
+    return MarkdownBody(
+      data: widget.data,
+      selectable: widget.selectable,
+      syntaxHighlighter: _highlighter,
+      onTapLink: (_, href, _) => unawaited(_openLink(context, href)),
+      styleSheet: _styleSheet!,
     );
   }
 }

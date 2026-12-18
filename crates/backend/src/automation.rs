@@ -1,7 +1,8 @@
 //! Prompt submitter that invokes the external UI Automation helper (`crc-uia`).
 
 use crate::prompts::{
-    PromptSubmissionRequest, PromptSubmitOutcome, PromptSubmitter, UnavailablePromptSubmitter,
+    ArchiveSessionRequest, CreateSessionRequest, PromptSubmissionRequest, PromptSubmitOutcome,
+    PromptSubmitter, UnavailablePromptSubmitter,
 };
 use crate::state::Config;
 use serde_json::Value;
@@ -71,6 +72,126 @@ impl CommandPromptSubmitter {
 
 fn truncate(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
+}
+
+enum HelperRun {
+    Finished {
+        success: bool,
+        stdout: String,
+        stderr: String,
+    },
+    TimedOut,
+}
+
+impl CommandPromptSubmitter {
+    async fn run_helper(
+        &self,
+        args: Vec<String>,
+        stdin_data: Option<String>,
+    ) -> Result<HelperRun, String> {
+        let started = Instant::now();
+        let _guard = match tokio::time::timeout(self.timeout, self.lock.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(
+                    "another UI automation operation is in progress; request was not sent"
+                        .to_string(),
+                )
+            }
+        };
+        let remaining = self.timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(
+                "timed out waiting for UI automation adapter lock; request was not sent"
+                    .to_string(),
+            );
+        }
+        let mut command = Command::new(&self.command);
+        command.args(&args);
+        if stdin_data.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("failed to start UI automation adapter: {e}"))?;
+        if let (Some(mut stdin), Some(data)) = (child.stdin.take(), stdin_data) {
+            stdin
+                .write_all(data.as_bytes())
+                .await
+                .map_err(|e| format!("failed to pass data to UI automation adapter: {e}"))?;
+        }
+        match tokio::time::timeout(remaining, child.wait_with_output()).await {
+            Ok(Ok(output)) => Ok(HelperRun::Finished {
+                success: output.status.success(),
+                stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            }),
+            Ok(Err(error)) => Err(format!("UI automation adapter failed: {error}")),
+            Err(_) => Ok(HelperRun::TimedOut),
+        }
+    }
+}
+
+fn parse_action_outcome(run: HelperRun) -> Result<PromptSubmitOutcome, String> {
+    let HelperRun::Finished {
+        success,
+        stdout,
+        stderr,
+    } = run
+    else {
+        return Ok(PromptSubmitOutcome::Uncertain {
+            detail: "UI automation adapter timed out".to_string(),
+        });
+    };
+    if let Ok(value) = serde_json::from_str::<Value>(&stdout) {
+        let status = value.get("status").and_then(Value::as_str).unwrap_or("");
+        let detail = value
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(|s| truncate(s, MAX_DETAIL_CHARS));
+        match status {
+            "submitted" | "archived" => {
+                if !success {
+                    return Err(format!(
+                        "UI automation adapter exited unsuccessfully after reporting {status}"
+                    ));
+                }
+                return Ok(PromptSubmitOutcome::Submitted { detail });
+            }
+            "uncertain" => {
+                return Ok(PromptSubmitOutcome::Uncertain {
+                    detail: detail.unwrap_or_else(|| {
+                        "automation adapter reported uncertain result".to_string()
+                    }),
+                });
+            }
+            "failed" => {
+                return Err(
+                    detail.unwrap_or_else(|| "automation adapter reported failure".to_string())
+                );
+            }
+            _ => {
+                return Err(format!(
+                    "UI automation adapter returned unknown status: {}",
+                    truncate(&stdout, 200)
+                ));
+            }
+        }
+    }
+    if success {
+        return Err("UI automation adapter returned no status JSON".to_string());
+    }
+    let message = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        "UI automation adapter exited unsuccessfully".to_string()
+    };
+    Err(truncate(&message, MAX_DETAIL_CHARS))
 }
 
 impl PromptSubmitter for CommandPromptSubmitter {
@@ -192,6 +313,96 @@ impl PromptSubmitter for CommandPromptSubmitter {
                 format!("UI automation adapter exited with {}", output.status)
             };
             Err(truncate(&message, MAX_DETAIL_CHARS))
+        })
+    }
+
+    fn list_projects<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let run = self
+                .run_helper(vec!["list-projects".to_string()], None)
+                .await?;
+            let HelperRun::Finished {
+                success,
+                stdout,
+                stderr,
+            } = run
+            else {
+                return Err("UI automation adapter timed out listing projects".to_string());
+            };
+            if let Ok(value) = serde_json::from_str::<Value>(&stdout) {
+                if success && value.get("status").and_then(Value::as_str) == Some("ok") {
+                    return Ok(value
+                        .get("projects")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default());
+                }
+                if let Some(detail) = value.get("detail").and_then(Value::as_str) {
+                    return Err(truncate(detail, MAX_DETAIL_CHARS));
+                }
+            }
+            let message = if !stderr.is_empty() {
+                stderr
+            } else if !stdout.is_empty() {
+                stdout
+            } else {
+                "UI automation adapter returned no project list".to_string()
+            };
+            Err(truncate(&message, MAX_DETAIL_CHARS))
+        })
+    }
+
+    fn create_session<'a>(
+        &'a self,
+        request: CreateSessionRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<PromptSubmitOutcome, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let run = self
+                .run_helper(
+                    vec![
+                        "create-session".to_string(),
+                        "--project".to_string(),
+                        request.project,
+                    ],
+                    Some(request.prompt),
+                )
+                .await?;
+            parse_action_outcome(run)
+        })
+    }
+
+    fn archive_session<'a>(
+        &'a self,
+        request: ArchiveSessionRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<PromptSubmitOutcome, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut args = vec![
+                "archive-session".to_string(),
+                "--session-id".to_string(),
+                request.session_id.clone(),
+                "--project".to_string(),
+                request.project.clone(),
+                "--session-title".to_string(),
+                request.session_title.clone(),
+            ];
+            if !request.transcript_path.trim().is_empty() {
+                args.push("--transcript-path".to_string());
+                args.push(request.transcript_path);
+            }
+            if !request.cwd.trim().is_empty() {
+                args.push("--cwd".to_string());
+                args.push(request.cwd);
+            }
+            let run = self.run_helper(args, None).await?;
+            parse_action_outcome(run)
         })
     }
 }

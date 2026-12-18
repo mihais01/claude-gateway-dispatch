@@ -123,7 +123,12 @@ pub(crate) async fn health(State(state): State<Arc<AppState>>) -> Response {
 
 pub(crate) async fn list_sessions(State(state): State<Arc<AppState>>) -> Json<Value> {
     let inner = state.inner.read().await;
-    let mut sessions: Vec<Session> = inner.sessions.values().cloned().collect();
+    let mut sessions: Vec<Session> = inner
+        .sessions
+        .values()
+        .filter(|session| !session.archived)
+        .cloned()
+        .collect();
     sessions.sort_by_key(|a| std::cmp::Reverse(a.last_activity));
     Json(json!({ "sessions": sessions, "cursor": inner.seq }))
 }
@@ -133,7 +138,7 @@ pub(crate) async fn get_session(
     Path(id): Path<String>,
 ) -> Response {
     let inner = state.inner.read().await;
-    match inner.sessions.get(&id) {
+    match inner.sessions.get(&id).filter(|session| !session.archived) {
         Some(session) => Json(json!({ "session": session })).into_response(),
         None => (
             StatusCode::NOT_FOUND,
@@ -241,7 +246,12 @@ async fn build_snapshot(state: &Arc<AppState>, auth: &AuthDevice, since: Option<
     let pending = pending_interactions(state).await;
     let backlog = state.events_for_resume(since).await;
     let inner = state.inner.read().await;
-    let mut sessions: Vec<Session> = inner.sessions.values().cloned().collect();
+    let mut sessions: Vec<Session> = inner
+        .sessions
+        .values()
+        .filter(|session| !session.archived)
+        .cloned()
+        .collect();
     sessions.sort_by_key(|a| std::cmp::Reverse(a.last_activity));
     json!({
         "type": "snapshot",

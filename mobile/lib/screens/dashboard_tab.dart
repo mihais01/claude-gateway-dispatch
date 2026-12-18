@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
 import '../app_scope.dart';
+import '../controllers/app_controller.dart';
 import '../models/models.dart';
+import '../services/api_client.dart';
 import '../utils/format.dart';
 import '../widgets/common.dart';
 import 'session_screen.dart';
@@ -26,6 +28,33 @@ class _DashboardTabState extends State<DashboardTab> {
   void dispose() {
     _searchController.dispose();
     super.dispose();
+  }
+
+  Future<void> _openNewSession() async {
+    final controller = AppScope.of(context);
+    final result = await showModalBottomSheet<SessionCreationResult>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _NewSessionSheet(controller: controller),
+    );
+    if (!mounted || result == null) return;
+    if (result.isCreated && result.session != null) {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => SessionScreen(sessionId: result.session!.id),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            result.detail?.trim().isNotEmpty == true
+                ? result.detail!.trim()
+                : 'Session creation requested; it will appear when hooks report it.',
+          ),
+        ),
+      );
+    }
   }
 
   bool _matches(Session session) {
@@ -125,6 +154,16 @@ class _DashboardTabState extends State<DashboardTab> {
             ),
           ],
           const SizedBox(height: 16),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton.tonalIcon(
+              key: const Key('new-session-btn'),
+              onPressed: _openNewSession,
+              icon: const Icon(Icons.add),
+              label: const Text('New session'),
+            ),
+          ),
+          const SizedBox(height: 12),
           TextField(
             key: const Key('session-search'),
             controller: _searchController,
@@ -282,6 +321,188 @@ class _DashboardTabState extends State<DashboardTab> {
                   ),
             ],
         ],
+      ),
+    );
+  }
+}
+
+class _NewSessionSheet extends StatefulWidget {
+  const _NewSessionSheet({required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<_NewSessionSheet> createState() => _NewSessionSheetState();
+}
+
+class _NewSessionSheetState extends State<_NewSessionSheet> {
+  final _promptController = TextEditingController();
+  List<String> _projects = const [];
+  String? _selectedProject;
+  String? _error;
+  bool _loading = true;
+  bool _submitting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadProjects();
+  }
+
+  @override
+  void dispose() {
+    _promptController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadProjects() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final projects = await widget.controller.fetchProjects();
+      if (!mounted) return;
+      setState(() {
+        _projects = projects;
+        _selectedProject = projects.isEmpty ? null : projects.first;
+        _loading = false;
+      });
+    } on ApiException catch (error) {
+      if (!mounted || error.isUnauthorized) return;
+      setState(() {
+        _loading = false;
+        _error = error.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = 'Could not load Claude Desktop projects.';
+      });
+    }
+  }
+
+  Future<void> _submit() async {
+    final project = _selectedProject;
+    final prompt = _promptController.text.trim();
+    if (project == null || prompt.isEmpty || _submitting) return;
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    try {
+      final result = await widget.controller.createSession(
+        project: project,
+        prompt: prompt,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(result);
+    } on ApiException catch (error) {
+      if (!mounted || error.isUnauthorized) return;
+      setState(() {
+        _submitting = false;
+        _error = error.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _error = 'Could not create the session.';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    return SafeArea(
+      child: Padding(
+        key: const Key('new-session-sheet'),
+        padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + bottomInset),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'New session',
+              style: theme.textTheme.titleMedium
+                  ?.copyWith(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Choose a Claude Desktop project and send the first prompt.',
+              style: theme.textTheme.bodySmall
+                  ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+            ),
+            const SizedBox(height: 12),
+            if (_loading)
+              const Padding(
+                padding: EdgeInsets.all(16),
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else if (_projects.isEmpty)
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (_error != null) ErrorBanner(_error!),
+                  const SizedBox(height: 8),
+                  const Text('No Claude Desktop projects were found.'),
+                  const SizedBox(height: 8),
+                  OutlinedButton(
+                    key: const Key('new-session-retry'),
+                    onPressed: _loadProjects,
+                    child: const Text('Retry'),
+                  ),
+                ],
+              )
+            else ...[
+              DropdownButtonFormField<String>(
+                key: const Key('new-session-project'),
+                initialValue: _selectedProject,
+                decoration: const InputDecoration(labelText: 'Project'),
+                items: [
+                  for (final project in _projects)
+                    DropdownMenuItem(value: project, child: Text(project)),
+                ],
+                onChanged: _submitting
+                    ? null
+                    : (value) => setState(() => _selectedProject = value),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                key: const Key('new-session-prompt'),
+                controller: _promptController,
+                enabled: !_submitting,
+                minLines: 3,
+                maxLines: 6,
+                maxLength: 100000,
+                decoration: const InputDecoration(
+                  labelText: 'First prompt',
+                  counterText: '',
+                ),
+              ),
+              if (_error != null) ...[
+                ErrorBanner(_error!),
+                const SizedBox(height: 8),
+              ],
+              const SizedBox(height: 10),
+              FilledButton.icon(
+                key: const Key('new-session-submit'),
+                onPressed: _submitting ? null : _submit,
+                icon: _submitting
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.send_outlined),
+                label: Text(_submitting ? 'Creating…' : 'Create session'),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }

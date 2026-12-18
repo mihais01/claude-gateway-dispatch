@@ -177,6 +177,33 @@ class Session {
   }
 }
 
+class SessionCreationResult {
+  const SessionCreationResult({
+    required this.status,
+    required this.creationId,
+    this.session,
+    this.detail,
+  });
+
+  final String status;
+  final String creationId;
+  final Session? session;
+  final String? detail;
+
+  bool get isCreated => status == 'created' && session != null;
+  bool get isPending => status == 'pending';
+
+  factory SessionCreationResult.fromJson(Map<String, dynamic> json) {
+    final session = _mapOf(json['session']);
+    return SessionCreationResult(
+      status: _stringOf(json['status']),
+      creationId: _stringOf(json['creation_id']),
+      session: session == null ? null : Session.fromJson(session),
+      detail: json['detail'] as String?,
+    );
+  }
+}
+
 class EventRecord {
   const EventRecord({
     required this.seq,

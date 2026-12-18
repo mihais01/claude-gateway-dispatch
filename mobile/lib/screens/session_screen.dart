@@ -318,6 +318,51 @@ class _SessionScreenState extends State<SessionScreen> with WidgetsBindingObserv
     }
   }
 
+  Future<void> _archiveSession(Session session) async {
+    final controller = _controller;
+    if (controller == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Archive session?'),
+        content: Text(
+          'This archives "${session.displayName}" in Claude Desktop and removes it from remote lists.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const Key('archive-confirm'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Archive'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await controller.archiveSession(session.id);
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      Navigator.of(context).maybePop(true);
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Session archived')),
+      );
+    } on ApiException catch (error) {
+      if (!mounted || error.isUnauthorized) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error.message)),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not archive the session')),
+      );
+    }
+  }
+
   Future<void> _showSessionNotificationSheet(Session session) async {
     final controller = _controller;
     if (controller == null) return;
@@ -580,6 +625,12 @@ class _SessionScreenState extends State<SessionScreen> with WidgetsBindingObserv
             ),
             onPressed: () => _showSessionNotificationSheet(session),
           ),
+          IconButton(
+            key: const Key('session-archive-btn'),
+            tooltip: 'Archive session',
+            icon: const Icon(Icons.archive_outlined),
+            onPressed: () => _archiveSession(session),
+          ),
         ],
       ),
       body: Column(
@@ -806,9 +857,28 @@ class _ConversationBody extends StatelessWidget {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
         itemCount: itemCount,
+        findChildIndexCallback: (key) {
+          if (key is! ValueKey<String>) return null;
+          final value = key.value;
+          if (value.startsWith('pending-')) {
+            final id = value.substring('pending-'.length);
+            final pendingIndex = bottomPending.indexWhere((item) => item.id == id);
+            return pendingIndex < 0 ? null : pendingIndex;
+          }
+          if (value.startsWith('node-')) {
+            final nodeIndex = nodes.indexWhere((node) => 'node-${node.id}' == value);
+            if (nodeIndex < 0) return null;
+            return bottomPending.length + (nodes.length - 1 - nodeIndex);
+          }
+          if (value == 'older-indicator') {
+            return bottomPending.length + nodes.length;
+          }
+          return null;
+        },
         itemBuilder: (context, index) {
           if (index < bottomPending.length) {
             return _PendingInteractionCard(
+              key: ValueKey('pending-${bottomPending[index].id}'),
               interaction: bottomPending[index],
               onReview: () => onOpenInteraction(bottomPending[index].id),
             );
@@ -829,6 +899,7 @@ class _ConversationBody extends StatelessWidget {
           }
           if (conversation.loadingOlder) {
             return const Padding(
+              key: ValueKey('older-indicator'),
               padding: EdgeInsets.symmetric(vertical: 12),
               child: Center(
                 child: SizedBox(
@@ -840,6 +911,7 @@ class _ConversationBody extends StatelessWidget {
             );
           }
           return Padding(
+            key: const ValueKey('older-indicator'),
             padding: const EdgeInsets.symmetric(vertical: 8),
             child: Center(
               child: Text(
@@ -858,6 +930,7 @@ class _ConversationBody extends StatelessWidget {
 
 class _PendingInteractionCard extends StatelessWidget {
   const _PendingInteractionCard({
+    super.key,
     required this.interaction,
     required this.onReview,
   });

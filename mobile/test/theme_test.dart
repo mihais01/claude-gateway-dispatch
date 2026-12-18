@@ -3,6 +3,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('theme instances are cached to avoid rebuilding markdown/selection', () {
+    expect(identical(CrcTheme.light(), CrcTheme.light()), isTrue);
+    expect(identical(CrcTheme.dark(), CrcTheme.dark()), isTrue);
+    expect(identical(CrcTheme.light(), CrcTheme.dark()), isFalse);
+  });
+
   test('light theme uses Claude Desktop light tokens', () {
     final theme = CrcTheme.light();
     expect(theme.brightness, Brightness.light);

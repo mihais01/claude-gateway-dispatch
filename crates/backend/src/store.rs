@@ -63,6 +63,7 @@ fn session_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Session, String> {
         last_assistant: row.get("last_assistant"),
         current_tool: row.get("current_tool"),
         pending_interaction,
+        archived: row.get::<i64, _>("archived") != 0,
         transcript_path: row.get("transcript_path"),
     })
 }
@@ -141,6 +142,7 @@ fn prompt_from_row(row: &sqlx::sqlite::SqliteRow) -> PromptRecord {
 const MIGRATION_V1: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_V2: &str = include_str!("../migrations/0002_notifications.sql");
 const MIGRATION_V3: &str = include_str!("../migrations/0003_attachments.sql");
+const MIGRATION_V4: &str = include_str!("../migrations/0004_session_archived.sql");
 
 async fn run_migrations(pool: &SqlitePool) -> Result<(), String> {
     sqlx::query(
@@ -149,7 +151,12 @@ async fn run_migrations(pool: &SqlitePool) -> Result<(), String> {
     .execute(pool)
     .await
     .map_err(|e| map_err("create schema_migrations", e))?;
-    let migrations: [(i64, &str); 3] = [(1, MIGRATION_V1), (2, MIGRATION_V2), (3, MIGRATION_V3)];
+    let migrations: [(i64, &str); 4] = [
+        (1, MIGRATION_V1),
+        (2, MIGRATION_V2),
+        (3, MIGRATION_V3),
+        (4, MIGRATION_V4),
+    ];
     for (version, sql) in migrations {
         let applied: Option<i64> =
             sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version = ?")
@@ -273,7 +280,7 @@ impl SqliteStore {
     pub async fn load_all(&self) -> Result<LoadedState, String> {
         let session_rows = sqlx::query(
             "SELECT id, title, project, cwd, state, created_at, last_activity, last_prompt, \
-             last_assistant, current_tool, pending_interaction, transcript_path FROM sessions \
+             last_assistant, current_tool, pending_interaction, archived, transcript_path FROM sessions \
              ORDER BY last_activity DESC",
         )
         .fetch_all(&self.pool)
@@ -397,13 +404,14 @@ impl SqliteStore {
         };
         sqlx::query(
             "INSERT INTO sessions (id, title, project, cwd, state, created_at, last_activity, \
-             last_prompt, last_assistant, current_tool, pending_interaction, transcript_path, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             last_prompt, last_assistant, current_tool, pending_interaction, transcript_path, archived, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(id) DO UPDATE SET title=excluded.title, project=excluded.project, \
              cwd=excluded.cwd, state=excluded.state, last_activity=excluded.last_activity, \
              last_prompt=excluded.last_prompt, last_assistant=excluded.last_assistant, \
              current_tool=excluded.current_tool, pending_interaction=excluded.pending_interaction, \
-             transcript_path=excluded.transcript_path, updated_at=excluded.updated_at",
+             transcript_path=excluded.transcript_path, archived=excluded.archived, \
+             updated_at=excluded.updated_at",
         )
         .bind(&session.id)
         .bind(&session.title)
@@ -417,6 +425,7 @@ impl SqliteStore {
         .bind(&session.current_tool)
         .bind(pending)
         .bind(&session.transcript_path)
+        .bind(if session.archived { 1i64 } else { 0i64 })
         .bind(crate::state::now_ms() as i64)
         .execute(&self.pool)
         .await

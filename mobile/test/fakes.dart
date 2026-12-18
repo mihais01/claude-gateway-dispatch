@@ -317,6 +317,15 @@ class FakeBackend {
   final List<LoggedRequest> requests = [];
   final List<Map<String, dynamic>> respondBodies = [];
   final List<Map<String, dynamic>> promptBodies = [];
+  List<String> projects = [];
+  String? projectsError;
+  bool createSessionPending = false;
+  String? createSessionError;
+  int createSessionCalls = 0;
+  String createdSessionId = 'session-new';
+  int archiveCalls = 0;
+  String? archiveError;
+  final List<Map<String, dynamic>> createSessionBodies = [];
   int pairCalls = 0;
   int _promptCounter = 0;
 
@@ -405,6 +414,77 @@ class FakeBackend {
         'cursor': cursor,
       });
     }
+    if (method == 'GET' && path == '/api/v1/projects') {
+      if (projectsError != null) {
+        return _json(
+          {'error': 'automation_unavailable', 'message': projectsError},
+          503,
+        );
+      }
+      return _json({'projects': projects});
+    }
+    if (method == 'POST' && path == '/api/v1/sessions') {
+      createSessionCalls++;
+      final body = _decode(request.body);
+      createSessionBodies.add(body);
+      if (createSessionError != null) {
+        return _json(
+          {'error': 'automation_failed', 'message': createSessionError},
+          502,
+        );
+      }
+      if (createSessionPending) {
+        return _json({
+          'status': 'pending',
+          'creation_id': 'creation-pending',
+          'detail': 'awaiting hooks',
+        }, 202);
+      }
+      final now = DateTime.now();
+      final created = Session(
+        id: createdSessionId,
+        title: 'New session',
+        project: body['project']?.toString() ?? '',
+        cwd: '/work/${body['project']}',
+        state: SessionState.idle,
+        createdAt: now,
+        lastActivity: now,
+        lastPrompt: body['prompt']?.toString() ?? '',
+        lastAssistant: '',
+        currentTool: null,
+        pendingInteraction: null,
+      );
+      sessions.add(created);
+      return _json({
+        'status': 'created',
+        'creation_id': 'creation-1',
+        'session': sessionToJson(created),
+      }, 201);
+    }
+    final archiveMatch =
+        RegExp(r'^/api/v1/sessions/([^/]+)/archive$').firstMatch(path);
+    if (method == 'POST' && archiveMatch != null) {
+      archiveCalls++;
+      final id = Uri.decodeComponent(archiveMatch.group(1)!);
+      final index = sessions.indexWhere((session) => session.id == id);
+      if (index < 0) {
+        return _json(
+          {'error': 'session_not_found', 'message': 'session not found'},
+          404,
+        );
+      }
+      if (archiveError != null) {
+        return _json(
+          {'error': 'archive_failed', 'message': archiveError},
+          502,
+        );
+      }
+      final archived = sessions.removeAt(index);
+      return _json({
+        'status': 'archived',
+        'session': sessionToJson(archived),
+      });
+    }
     if (method == 'GET' && path == '/api/v1/interactions') {
       final status = request.url.queryParameters['status'] ?? 'all';
       final filtered = interactions.where((interaction) {
@@ -442,7 +522,8 @@ class FakeBackend {
       if (!existing.isPending) {
         return _json({'error': 'interaction_not_pending', 'message': 'interaction is already resolved'}, 409);
       }
-      if (action != 'approve' && action != 'reject') {
+      if (action != 'approve' && action != 'reject' &&
+          !(action == 'revise' && existing.kind == 'plan')) {
         if (action == 'answer' && allowQuestionAnswers) {
           final updated = Interaction(
             id: existing.id,
@@ -486,7 +567,9 @@ class FakeBackend {
         resolvedAt: DateTime.now(),
         resolvedBy: authDeviceId,
         resolvedByName: authDeviceName,
-        decisionMessage: action == 'reject' ? body['message'] as String? : null,
+        decisionMessage: action == 'reject' || action == 'revise'
+            ? body['message'] as String?
+            : null,
       );
       interactions[index] = updated;
       return _json({'interaction': interactionToJson(updated)});

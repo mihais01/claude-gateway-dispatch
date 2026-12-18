@@ -42,6 +42,10 @@ class _PermissionScreenState extends State<PermissionScreen> {
     final controller = AppScope.of(context);
     if (controller.respondingIds.contains(interaction.id)) return;
     setState(() => _error = null);
+    if (action == 'revise' && _rejectController.text.trim().isEmpty) {
+      setState(() => _error = 'Enter feedback to revise the plan.');
+      return;
+    }
     if (action == 'approve' && interaction.isHighRisk) {
       final confirmed = await showDialog<bool>(
         context: context,
@@ -94,7 +98,9 @@ class _PermissionScreenState extends State<PermissionScreen> {
       await controller.respondInteraction(
         interaction.id,
         action,
-        message: action == 'reject' ? _rejectController.text : null,
+        message: action == 'reject' || action == 'revise'
+            ? _rejectController.text
+            : null,
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -102,7 +108,9 @@ class _PermissionScreenState extends State<PermissionScreen> {
           content: Text(
             action == 'approve'
                 ? 'Approved once for this request'
-                : 'Request rejected',
+                : action == 'revise'
+                    ? 'Feedback sent to revise the plan'
+                    : 'Request rejected',
           ),
         ),
       );
@@ -126,9 +134,34 @@ class _PermissionScreenState extends State<PermissionScreen> {
     required String rejectLabel,
     required String approveLabel,
     required String expiredMessage,
+    bool planMode = false,
   }) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final approveButton = FilledButton.icon(
+      key: const Key('permission-approve-btn'),
+      onPressed: disabled ? null : () => _respond(interaction, 'approve'),
+      icon: busy
+          ? const SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : const Icon(Icons.check),
+      label: Text(approveLabel),
+      style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+    );
+    final rejectButton = OutlinedButton.icon(
+      key: const Key('permission-reject-btn'),
+      onPressed: disabled ? null : () => _respond(interaction, 'reject'),
+      icon: const Icon(Icons.block),
+      label: Text(rejectLabel),
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size.fromHeight(48),
+        foregroundColor: scheme.error,
+        side: BorderSide(color: scheme.error.withValues(alpha: 0.5)),
+      ),
+    );
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(14),
@@ -136,27 +169,35 @@ class _PermissionScreenState extends State<PermissionScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'Decision',
+              planMode ? 'Plan decision' : 'Decision',
               style: theme.textTheme.titleSmall
                   ?.copyWith(fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 6),
             Text(
-              'Approval applies only to this request. Persistent permission changes are not offered.',
+              planMode
+                  ? 'Approve the plan, send feedback to revise it, or reject it.'
+                  : 'Approval applies only to this request. Persistent permission changes are not offered.',
               style: theme.textTheme.bodySmall
                   ?.copyWith(color: scheme.onSurfaceVariant),
             ),
             const SizedBox(height: 10),
             TextField(
-              key: const Key('permission-reject-message'),
+              key: planMode
+                  ? const Key('plan-feedback-message')
+                  : const Key('permission-reject-message'),
               controller: _rejectController,
               enabled: !disabled,
               maxLines: 3,
               minLines: 2,
               maxLength: 2000,
-              decoration: const InputDecoration(
-                labelText: 'Explanation when rejecting (optional)',
-                hintText: 'Sent to Claude if you reject',
+              decoration: InputDecoration(
+                labelText: planMode
+                    ? 'Plan feedback (required to revise)'
+                    : 'Explanation when rejecting (optional)',
+                hintText: planMode
+                    ? 'Tell Claude what to change; optional when rejecting'
+                    : 'Sent to Claude if you reject',
                 counterText: '',
               ),
             ),
@@ -169,45 +210,36 @@ class _PermissionScreenState extends State<PermissionScreen> {
               ErrorBanner(expiredMessage),
             ],
             const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    key: const Key('permission-reject-btn'),
-                    onPressed: disabled
-                        ? null
-                        : () => _respond(interaction, 'reject'),
-                    icon: const Icon(Icons.block),
-                    label: Text(rejectLabel),
-                    style: OutlinedButton.styleFrom(
-                      minimumSize: const Size.fromHeight(48),
-                      foregroundColor: scheme.error,
-                      side: BorderSide(color: scheme.error.withValues(alpha: 0.5)),
+            if (planMode) ...[
+              SizedBox(width: double.infinity, child: approveButton),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(child: rejectButton),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton.tonalIcon(
+                      key: const Key('plan-revise-btn'),
+                      onPressed: disabled
+                          ? null
+                          : () => _respond(interaction, 'revise'),
+                      icon: const Icon(Icons.edit_outlined),
+                      label: const Text('Revise plan'),
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size.fromHeight(48),
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: FilledButton.icon(
-                    key: const Key('permission-approve-btn'),
-                    onPressed: disabled
-                        ? null
-                        : () => _respond(interaction, 'approve'),
-                    icon: busy
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.check),
-                    label: Text(approveLabel),
-                    style: FilledButton.styleFrom(
-                      minimumSize: const Size.fromHeight(48),
-                    ),
-                  ),
-                ),
-              ],
-            ),
+                ],
+              ),
+            ] else
+              Row(
+                children: [
+                  Expanded(child: rejectButton),
+                  const SizedBox(width: 10),
+                  Expanded(child: approveButton),
+                ],
+              ),
           ],
         ),
       ),
@@ -387,6 +419,7 @@ class _PermissionScreenState extends State<PermissionScreen> {
               approveLabel: 'Approve plan',
               expiredMessage:
                   'This plan request expired. Claude Code falls back to its local plan prompt.',
+              planMode: true,
             ),
           ] else ...[
             const SizedBox(height: 12),

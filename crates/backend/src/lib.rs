@@ -16,6 +16,7 @@ mod interactions;
 mod model;
 mod notifications;
 mod prompts;
+mod session_admin;
 mod state;
 mod store;
 mod titles;
@@ -36,7 +37,8 @@ pub use notifications::{
     NotificationProvider, NotificationReceipt, NtfyProvider,
 };
 pub use prompts::{
-    PromptSubmissionRequest, PromptSubmitOutcome, PromptSubmitter, UnavailablePromptSubmitter,
+    ArchiveSessionRequest, CreateSessionRequest, PromptSubmissionRequest, PromptSubmitOutcome,
+    PromptSubmitter, UnavailablePromptSubmitter,
 };
 pub use state::{
     new_state, new_state_with, new_state_with_notifications, open_persistent_state,
@@ -63,6 +65,7 @@ use notifications::{
     get_notification_settings, list_notifications, put_notification_settings,
     put_session_notification_settings, send_test_notification,
 };
+use session_admin::{archive_session, create_session, list_projects};
 use std::sync::Arc;
 
 /// Local listener router: full local control surface with no device auth.
@@ -78,8 +81,10 @@ pub fn build_local_router(state: Arc<AppState>) -> Router {
         .route("/manifest.webmanifest", get(web_manifest))
         .route("/api/v1/health", get(health))
         .route("/api/v1/auth/status", get(auth_status))
-        .route("/api/v1/sessions", get(list_sessions))
+        .route("/api/v1/sessions", get(list_sessions).post(create_session))
         .route("/api/v1/sessions/{id}", get(get_session))
+        .route("/api/v1/sessions/{id}/archive", post(archive_session))
+        .route("/api/v1/projects", get(list_projects))
         .route("/api/v1/sessions/{id}/conversation", get(get_conversation))
         .route(
             "/api/v1/sessions/{id}/attachments",
@@ -133,8 +138,10 @@ pub fn build_local_router(state: Arc<AppState>) -> Router {
 pub fn build_remote_router(state: Arc<AppState>) -> Router {
     let protected: Router<Arc<AppState>> = Router::new()
         .route("/api/v1/auth/status", get(auth_status))
-        .route("/api/v1/sessions", get(list_sessions))
+        .route("/api/v1/sessions", get(list_sessions).post(create_session))
         .route("/api/v1/sessions/{id}", get(get_session))
+        .route("/api/v1/sessions/{id}/archive", post(archive_session))
+        .route("/api/v1/projects", get(list_projects))
         .route("/api/v1/sessions/{id}/conversation", get(get_conversation))
         .route(
             "/api/v1/sessions/{id}/attachments",

@@ -229,8 +229,11 @@ class CrcPalette {
 }
 
 class CrcTheme {
-  static ThemeData light() => _build(CrcPalette.light);
-  static ThemeData dark() => _build(CrcPalette.dark);
+  static final ThemeData _light = _build(CrcPalette.light);
+  static final ThemeData _dark = _build(CrcPalette.dark);
+
+  static ThemeData light() => _light;
+  static ThemeData dark() => _dark;
 
   static ThemeData _build(CrcPalette p) {
     final brightness = p.isDark ? Brightness.dark : Brightness.light;

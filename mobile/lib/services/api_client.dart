@@ -135,6 +135,7 @@ class ApiClient {
     Map<String, String>? query,
     bool auth = true,
     bool allowUnauthorized = false,
+    Duration? timeout,
   }) async {
     if (_closed) {
       throw const ApiException(null, 'closed', 'API client is closed');
@@ -149,9 +150,10 @@ class ApiClient {
       request.body = jsonEncode(body);
     }
     http.Response response;
+    final requestTimeout = timeout ?? _timeout;
     try {
-      final streamed = await _http.send(request).timeout(_timeout);
-      response = await http.Response.fromStream(streamed).timeout(_timeout);
+      final streamed = await _http.send(request).timeout(requestTimeout);
+      response = await http.Response.fromStream(streamed).timeout(requestTimeout);
     } on TimeoutException {
       throw const ApiException(null, 'timeout', 'Request timed out');
     } on SocketException {
@@ -229,6 +231,37 @@ class ApiClient {
   Future<Session> getSession(String sessionId) async {
     final data = _mapOf(await _json('GET', '/api/v1/sessions/${Uri.encodeComponent(sessionId)}'));
     return Session.fromJson(_mapOf(data['session']));
+  }
+
+  Future<List<String>> getProjects() async {
+    final data = _mapOf(await _json('GET', '/api/v1/projects'));
+    return _listOf(data['projects']).whereType<String>().toList(growable: false);
+  }
+
+  Future<SessionCreationResult> createSession({
+    required String project,
+    required String prompt,
+    required String clientRequestId,
+  }) async {
+    final data = _mapOf(await _json(
+      'POST',
+      '/api/v1/sessions',
+      body: {
+        'project': project,
+        'prompt': prompt,
+        'client_request_id': clientRequestId,
+      },
+      timeout: const Duration(seconds: 60),
+    ));
+    return SessionCreationResult.fromJson(data);
+  }
+
+  Future<void> archiveSession(String sessionId) async {
+    await _json(
+      'POST',
+      '/api/v1/sessions/${Uri.encodeComponent(sessionId)}/archive',
+      timeout: const Duration(seconds: 45),
+    );
   }
 
   Future<ConversationPage> getConversation(

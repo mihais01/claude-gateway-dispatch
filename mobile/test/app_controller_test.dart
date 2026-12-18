@@ -721,4 +721,39 @@ void main() {
     harness.controller.dispose();
   });
 
+
+  test('empty conversation delta does not notify listeners', () async {
+    final backend = FakeBackend()
+      ..sessions = [makeSession()]
+      ..conversations['session-1'] = [
+        makeUserMessage('user:u1', 'Hello'),
+      ];
+    final harness = ControllerHarness(backend: backend);
+    harness.build();
+    await harness.controller.init();
+    await harness.controller.pair(
+      baseUrl: backend.baseUrl,
+      code: 'ABCD-EFGH',
+      deviceName: 'Phone',
+    );
+    await settle();
+    await harness.controller.loadConversation('session-1');
+    await settle();
+    var notifications = 0;
+    harness.controller.addListener(() => notifications++);
+
+    await harness.controller.refreshConversationDelta('session-1');
+    expect(notifications, 0);
+
+    backend.conversations['session-1']!.add(
+      makeUserMessage('user:u2', 'New message'),
+    );
+    await harness.controller.refreshConversationDelta('session-1');
+    expect(notifications, 1);
+    expect(
+      harness.controller.conversationFor('session-1').items.map((item) => item.id),
+      ['user:u1', 'user:u2'],
+    );
+    harness.controller.dispose();
+  });
 }

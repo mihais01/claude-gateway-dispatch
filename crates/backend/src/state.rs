@@ -132,6 +132,21 @@ pub struct PairingChallenge {
     pub expires_at: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionCreationOutcome {
+    Pending,
+    Created(String),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SessionCreationRecord {
+    pub id: String,
+    pub client_request_id: Option<String>,
+    pub outcome: SessionCreationOutcome,
+    pub detail: Option<String>,
+    pub created_at: u64,
+}
+
 pub(crate) struct Inner {
     pub sessions: HashMap<String, Session>,
     pub events: VecDeque<Event>,
@@ -165,6 +180,8 @@ pub struct AppState {
     pub(crate) next_notification_id: AtomicI64,
     pub(crate) notification_reminders: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     pub(crate) title_cache: Mutex<HashMap<String, crate::titles::TitleCacheEntry>>,
+    pub(crate) session_create_lock: Mutex<()>,
+    pub(crate) session_creations: Mutex<HashMap<String, SessionCreationRecord>>,
 }
 
 pub fn new_state() -> (Arc<AppState>, broadcast::Receiver<Event>) {
@@ -218,6 +235,8 @@ pub fn new_state_with_notifications(
             next_notification_id: AtomicI64::new(1),
             notification_reminders: Mutex::new(HashMap::new()),
             title_cache: Mutex::new(HashMap::new()),
+            session_create_lock: Mutex::new(()),
+            session_creations: Mutex::new(HashMap::new()),
         }),
         rx,
     )
@@ -341,6 +360,8 @@ pub async fn open_persistent_state_with_notifications(
         next_notification_id: AtomicI64::new(1),
         notification_reminders: Mutex::new(HashMap::new()),
         title_cache: Mutex::new(HashMap::new()),
+        session_create_lock: Mutex::new(()),
+        session_creations: Mutex::new(HashMap::new()),
     });
 
     recover_persisted_state(&state).await;

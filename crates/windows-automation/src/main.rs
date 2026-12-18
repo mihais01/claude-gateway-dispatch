@@ -46,14 +46,15 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationTreeWalker, IUIAutomationValuePattern, TreeScope_Children, TreeScope_Descendants,
     UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
     UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_NamePropertyId, UIA_TextControlTypeId,
-    UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+    UIA_TextControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 
 const COMPOSER_NAME: &str = "Prompt";
 const SEND_BUTTON_NAME: &str = "Send";
 const TITLE_SUFFIX: &str = ", rename session";
+const NEW_SESSION_DOCUMENT_NAME: &str = "Claude";
 const FOLDER_PREFIX: &str = "Folder: ";
 const NEW_SESSION_PREFIX: &str = "New session in ";
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -758,6 +759,110 @@ impl Ui {
         }
     }
 
+    fn find_new_session_document(
+        &self,
+        window: &IUIAutomationElement,
+    ) -> Result<IUIAutomationElement, String> {
+        let doc_cond = self.control_type_condition(UIA_DocumentControlTypeId)?;
+        let docs = unsafe { window.FindAll(TreeScope_Descendants, &doc_cond) }
+            .map_err(|e| format!("failed to enumerate documents: {e}"))?;
+        let count = unsafe { docs.Length() }.map_err(|e| format!("document query failed: {e}"))?;
+        let mut matches = Vec::new();
+        for index in 0..count {
+            let Ok(doc) = (unsafe { docs.GetElement(index) }) else {
+                continue;
+            };
+            let name = bstr_to_string(unsafe { doc.CurrentName().unwrap_or_default() });
+            let aid = bstr_to_string(unsafe { doc.CurrentAutomationId().unwrap_or_default() });
+            if aid == "RootWebArea" && name == NEW_SESSION_DOCUMENT_NAME {
+                matches.push(doc);
+            }
+        }
+        match matches.len() {
+            0 => Err(
+                "Claude Desktop new session document not found; refusing UI automation".to_string(),
+            ),
+            1 => Ok(matches.remove(0)),
+            _ => Err(
+                "multiple Claude Desktop new session documents found; refusing UI automation"
+                    .to_string(),
+            ),
+        }
+    }
+
+    fn inspect_new_session_view(&self, window: IUIAutomationElement) -> Result<ActiveView, String> {
+        let offscreen = unsafe { window.CurrentIsOffscreen().map(bool_value).unwrap_or(true) };
+        if let Some(reason) = window_state_reason(false, is_window_minimized(&window), offscreen) {
+            return Err(reason.to_string());
+        }
+        let document = self.find_new_session_document(&window)?;
+        let document_offscreen = unsafe {
+            document
+                .CurrentIsOffscreen()
+                .map(bool_value)
+                .unwrap_or(true)
+        };
+        if document_offscreen {
+            return Err("Claude Desktop new session document is not visible".to_string());
+        }
+        let buttons = self.buttons_in(&document)?;
+        let mut folders: Vec<String> = Vec::new();
+        for button in &buttons {
+            let name = bstr_to_string(unsafe { button.CurrentName().unwrap_or_default() });
+            if let Some(value) = name.strip_prefix(FOLDER_PREFIX) {
+                let folder = value.trim();
+                if !folder.is_empty() {
+                    folders.push(folder.to_string());
+                }
+            }
+        }
+        let folder =
+            match folders.len() {
+                0 => None,
+                1 => folders.pop(),
+                _ => return Err(
+                    "multiple Claude Desktop project folder labels found; refusing UI automation"
+                        .to_string(),
+                ),
+            };
+        let edit_cond = self.prompt_edit_condition()?;
+        let edits = unsafe { document.FindAll(TreeScope_Descendants, &edit_cond) }
+            .map_err(|e| format!("failed to enumerate prompt composer: {e}"))?;
+        let edit_count =
+            unsafe { edits.Length() }.map_err(|e| format!("composer query failed: {e}"))?;
+        if edit_count != 1 {
+            return Err(match edit_count {
+                0 => "prompt composer not found in the new session document".to_string(),
+                _ => "multiple prompt composers found; refusing UI automation".to_string(),
+            });
+        }
+        let edit = unsafe { edits.GetElement(0) }
+            .map_err(|e| format!("prompt composer not found: {e}"))?;
+        let (enabled, edit_offscreen) = unsafe {
+            (
+                edit.CurrentIsEnabled().map(bool_value).unwrap_or(false),
+                edit.CurrentIsOffscreen().map(bool_value).unwrap_or(true),
+            )
+        };
+        if !enabled || edit_offscreen {
+            return Err(
+                "prompt composer is not available in the foreground Claude Desktop window"
+                    .to_string(),
+            );
+        }
+        let composer_value: IUIAutomationValuePattern = unsafe {
+            edit.GetCurrentPatternAs(UIA_ValuePatternId)
+                .map_err(|e| format!("prompt composer does not support ValuePattern: {e}"))?
+        };
+        Ok(ActiveView {
+            window,
+            document,
+            title: "New session".to_string(),
+            folder,
+            composer_value,
+        })
+    }
+
     fn find_active_view(&self) -> Result<ActiveView, String> {
         let window = self.find_window()?;
         self.inspect_window(window)
@@ -948,6 +1053,166 @@ impl Ui {
             }
         }
         Ok(result)
+    }
+
+    fn sidebar_projects(&self, window: &IUIAutomationElement) -> Result<Vec<String>, String> {
+        let document = self.find_main_document(window)?;
+        let buttons = self.buttons_in(&document)?;
+        let mut projects = Vec::new();
+        for button in buttons {
+            let name = bstr_to_string(unsafe { button.CurrentName().unwrap_or_default() });
+            if let Some(rest) = name.strip_prefix(NEW_SESSION_PREFIX) {
+                let project = rest.trim();
+                if !project.is_empty()
+                    && !projects
+                        .iter()
+                        .any(|existing: &String| existing.eq_ignore_ascii_case(project))
+                {
+                    projects.push(project.to_string());
+                }
+            }
+        }
+        projects.sort_by_key(|a| a.to_lowercase());
+        Ok(projects)
+    }
+
+    fn find_new_session_button(
+        &self,
+        window: &IUIAutomationElement,
+        project: &str,
+    ) -> Result<IUIAutomationElement, String> {
+        let document = self
+            .find_main_document(window)
+            .or_else(|_| self.find_new_session_document(window))?;
+        let buttons = self.buttons_in(&document)?;
+        let mut matches = Vec::new();
+        for button in buttons {
+            let name = bstr_to_string(unsafe { button.CurrentName().unwrap_or_default() });
+            if let Some(rest) = name.strip_prefix(NEW_SESSION_PREFIX) {
+                if folder_matches(Some(rest), project) {
+                    let enabled =
+                        unsafe { button.CurrentIsEnabled().map(bool_value).unwrap_or(false) };
+                    let offscreen =
+                        unsafe { button.CurrentIsOffscreen().map(bool_value).unwrap_or(true) };
+                    if enabled && !offscreen {
+                        matches.push(button);
+                    }
+                }
+            }
+        }
+        match matches.len() {
+            0 => Err(format!(
+                "New session control for project {project:?} was not found in the Claude Desktop sidebar"
+            )),
+            1 => Ok(matches.remove(0)),
+            _ => Err(format!(
+                "multiple New session controls found for project {project:?}; refusing to guess"
+            )),
+        }
+    }
+
+    fn find_session_options_button(
+        &self,
+        document: &IUIAutomationElement,
+        expected_title: &str,
+    ) -> Result<IUIAutomationElement, String> {
+        let Some(sidebar) = self.sidebar_root(document) else {
+            return Err("Claude Desktop sidebar not found; refusing UI automation".to_string());
+        };
+        let buttons = self.buttons_in(&sidebar)?;
+        let mut matches = Vec::new();
+        for button in buttons {
+            let name = bstr_to_string(unsafe { button.CurrentName().unwrap_or_default() });
+            if let Some(rest) = name.strip_prefix("More options for ") {
+                if title_matches(rest, expected_title) {
+                    matches.push(button);
+                }
+            }
+        }
+        match matches.len() {
+            0 => Err(
+                "session options control was not found in the Claude Desktop sidebar".to_string(),
+            ),
+            1 => Ok(matches.remove(0)),
+            _ => Err("multiple session options controls found; refusing to guess".to_string()),
+        }
+    }
+
+    fn archive_session_in_window(
+        &self,
+        window: &IUIAutomationElement,
+        projects: &[String],
+        expected_title: &str,
+    ) -> Result<(), String> {
+        let (view, _) = self.select_session_in_window(window, projects, expected_title)?;
+        let options = self.find_session_options_button(&view.document, expected_title)?;
+        let pattern: IUIAutomationExpandCollapsePattern = unsafe {
+            options
+                .GetCurrentPatternAs(UIA_ExpandCollapsePatternId)
+                .map_err(|e| {
+                    format!("session options control does not support ExpandCollapse: {e}")
+                })?
+        };
+        unsafe { pattern.Expand() }
+            .map_err(|e| format!("failed to open session options menu: {e}"))?;
+        let mut archive_item = None;
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(100));
+            let menu_cond = self.control_type_condition(UIA_MenuItemControlTypeId)?;
+            let root = unsafe {
+                self.automation
+                    .GetRootElement()
+                    .map_err(|e| format!("failed to get UIA root: {e}"))?
+            };
+            let items = unsafe { root.FindAll(TreeScope_Descendants, &menu_cond) }
+                .map_err(|e| format!("failed to enumerate menu items: {e}"))?;
+            let count = unsafe { items.Length() }.map_err(|e| format!("menu query failed: {e}"))?;
+            let mut matches = Vec::new();
+            for index in 0..count {
+                let Ok(item) = (unsafe { items.GetElement(index) }) else {
+                    continue;
+                };
+                let name = bstr_to_string(unsafe { item.CurrentName().unwrap_or_default() });
+                let offscreen =
+                    unsafe { item.CurrentIsOffscreen().map(bool_value).unwrap_or(true) };
+                if name == "Archive" && !offscreen {
+                    matches.push(item);
+                }
+            }
+            if matches.len() == 1 {
+                archive_item = Some(matches.remove(0));
+                break;
+            }
+            if matches.len() > 1 {
+                let _ = unsafe { pattern.Collapse() };
+                return Err("multiple Archive menu items found; refusing to guess".to_string());
+            }
+        }
+        let Some(archive_item) = archive_item else {
+            let _ = unsafe { pattern.Collapse() };
+            return Err("Archive menu item was not found; archive unavailable".to_string());
+        };
+        let invoke: IUIAutomationInvokePattern = unsafe {
+            archive_item
+                .GetCurrentPatternAs(UIA_InvokePatternId)
+                .map_err(|e| format!("Archive menu item does not support InvokePattern: {e}"))?
+        };
+        unsafe { invoke.Invoke() }.map_err(|e| format!("failed to invoke Archive: {e}"))?;
+        let start = Instant::now();
+        loop {
+            thread::sleep(Duration::from_millis(150));
+            let still_listed = self
+                .find_session_options_button(&view.document, expected_title)
+                .is_ok();
+            if !still_listed {
+                return Ok(());
+            }
+            if start.elapsed() >= SELECTION_TIMEOUT {
+                return Err(
+                    "Archive was invoked but the session still appears in the sidebar".to_string(),
+                );
+            }
+        }
     }
 
     fn hyperlinks_in(
@@ -1783,6 +2048,278 @@ fn submit_prompt(args: SessionArgs, prompt: &str) -> (Value, i32) {
     }
 }
 
+fn list_projects_output() -> (Value, i32) {
+    if is_workstation_locked() {
+        return (
+            json!({"status": "failed", "detail": "Windows workstation is locked; refusing UI automation"}),
+            1,
+        );
+    }
+    let ui = match Ui::new() {
+        Ok(ui) => ui,
+        Err(error) => return (json!({"status": "failed", "detail": error}), 1),
+    };
+    let window = match ui.find_window() {
+        Ok(window) => window,
+        Err(error) => return (json!({"status": "failed", "detail": error}), 1),
+    };
+    if is_window_minimized(&window) {
+        return (
+            json!({"status": "failed", "detail": "Claude Desktop window is minimized; refusing UI automation"}),
+            1,
+        );
+    }
+    match ui.sidebar_projects(&window) {
+        Ok(projects) => (json!({"status": "ok", "projects": projects}), 0),
+        Err(error) => (json!({"status": "failed", "detail": error}), 1),
+    }
+}
+
+fn parse_project_arg(args: &[String]) -> Result<String, String> {
+    let mut project: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--project" {
+            if project.is_some() {
+                return Err("--project may only be provided once".to_string());
+            }
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| "--project requires a value".to_string())?;
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err("--project must not be empty".to_string());
+            }
+            project = Some(trimmed.to_string());
+            index += 2;
+            continue;
+        }
+        return Err(format!("unexpected argument: {}", args[index]));
+    }
+    project.ok_or_else(|| "--project is required".to_string())
+}
+
+fn create_session_output(project: &str, prompt: &str) -> (Value, i32) {
+    if prompt.trim().is_empty() {
+        return (json!({"status": "failed", "detail": "empty prompt"}), 1);
+    }
+    if is_workstation_locked() {
+        return (
+            json!({"status": "failed", "detail": "Windows workstation is locked; refusing UI automation"}),
+            1,
+        );
+    }
+    let ui = match Ui::new() {
+        Ok(ui) => ui,
+        Err(error) => return (json!({"status": "failed", "detail": error}), 1),
+    };
+    let window = match ui.find_window() {
+        Ok(window) => window,
+        Err(error) => return (json!({"status": "failed", "detail": error}), 1),
+    };
+    if is_window_minimized(&window) {
+        return (
+            json!({"status": "failed", "detail": "Claude Desktop window is minimized; refusing UI automation"}),
+            1,
+        );
+    }
+    if let Err(error) = ensure_supported_desktop_version(&window) {
+        return (json!({"status": "failed", "detail": error}), 1);
+    }
+    let button = match ui.find_new_session_button(&window, project) {
+        Ok(button) => button,
+        Err(error) => return (json!({"status": "failed", "detail": error}), 1),
+    };
+    let invoke: IUIAutomationInvokePattern = match unsafe {
+        button.GetCurrentPatternAs(UIA_InvokePatternId)
+    } {
+        Ok(pattern) => pattern,
+        Err(error) => {
+            return (
+                json!({"status": "failed", "detail": format!("New session control does not support InvokePattern: {error}")}),
+                1,
+            )
+        }
+    };
+    if let Err(error) = unsafe { invoke.Invoke() } {
+        return (
+            json!({"status": "failed", "detail": format!("failed to invoke New session: {error}")}),
+            1,
+        );
+    }
+    let start = Instant::now();
+    let view = loop {
+        thread::sleep(Duration::from_millis(150));
+        if let Ok(view) = ui.inspect_new_session_view(window.clone()) {
+            if folder_matches(view.folder.as_deref(), project) {
+                match ui.composer_value(&view) {
+                    Ok(value) if value.trim().is_empty() => break view,
+                    Ok(_) => {
+                        return (
+                            json!({"status": "failed", "detail": "new session composer is not empty; refusing to overwrite"}),
+                            1,
+                        )
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        if start.elapsed() >= SETTLE_TIMEOUT {
+            return (
+                json!({"status": "failed", "detail": "new Claude Desktop session did not become active with an empty composer"}),
+                1,
+            );
+        }
+    };
+    if let Err(error) = ui.set_composer_value(&view, prompt) {
+        return (json!({"status": "failed", "detail": error}), 1);
+    }
+    let mut readback: Option<String> = None;
+    let mut last_read_error: Option<String> = None;
+    for attempt in 0..12 {
+        thread::sleep(Duration::from_millis(if attempt == 0 { 120 } else { 75 }));
+        match ui.composer_value(&view) {
+            Ok(value) => {
+                last_read_error = None;
+                let matched = prompt_text_matches(prompt, &value);
+                readback = Some(value);
+                if matched {
+                    break;
+                }
+            }
+            Err(error) => last_read_error = Some(error),
+        }
+    }
+    let readback = match readback {
+        Some(value) => value,
+        None => {
+            let _ = ui.set_composer_value(&view, "");
+            return (
+                json!({"status": "failed", "detail": format!("prompt text verification failed: {}", last_read_error.unwrap_or_else(|| "composer readback failed".to_string()))}),
+                1,
+            );
+        }
+    };
+    if !prompt_text_matches(prompt, &readback) {
+        let _ = ui.set_composer_value(&view, "");
+        return (
+            json!({"status": "failed", "detail": "prompt text verification failed after setting composer value"}),
+            1,
+        );
+    }
+    let fresh = match ui.inspect_new_session_view(view.window.clone()) {
+        Ok(fresh) if folder_matches(fresh.folder.as_deref(), project) => fresh,
+        Ok(_) => {
+            let _ = ui.set_composer_value(&view, "");
+            return (
+                json!({"status": "failed", "detail": "active Claude Desktop session changed before Send; refusing to submit"}),
+                1,
+            );
+        }
+        Err(error) => {
+            let _ = ui.set_composer_value(&view, "");
+            return (json!({"status": "failed", "detail": error}), 1);
+        }
+    };
+    match ui.composer_value(&fresh) {
+        Ok(value) if prompt_text_matches(prompt, &value) => {}
+        Ok(_) => {
+            let _ = ui.set_composer_value(&fresh, "");
+            return (
+                json!({"status": "failed", "detail": "prompt composer changed before Send; refusing to submit"}),
+                1,
+            );
+        }
+        Err(error) => {
+            let _ = ui.set_composer_value(&fresh, "");
+            return (json!({"status": "failed", "detail": error}), 1);
+        }
+    }
+    let send_button = match ui.find_send_button(&fresh) {
+        Ok(button) => button,
+        Err(error) => {
+            let _ = ui.set_composer_value(&fresh, "");
+            return (json!({"status": "failed", "detail": error}), 1);
+        }
+    };
+    if let Err(error) = ui.invoke_button(&send_button) {
+        let _ = ui.set_composer_value(&fresh, "");
+        return (json!({"status": "failed", "detail": error}), 1);
+    }
+    let sent = Instant::now();
+    loop {
+        thread::sleep(Duration::from_millis(120));
+        let current = ui
+            .inspect_new_session_view(window.clone())
+            .or_else(|_| ui.inspect_window(window.clone()));
+        if let Ok(current) = current {
+            match ui.composer_value(&current) {
+                Ok(value) if value.trim().is_empty() => {
+                    return (
+                        json!({"status": "submitted", "detail": "initial prompt submitted into new Claude Desktop session", "project": project}),
+                        0,
+                    )
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return (
+                        json!({"status": "uncertain", "detail": format!("Send was invoked but composer state could not be read: {error}")}),
+                        0,
+                    )
+                }
+            }
+        }
+        if sent.elapsed() >= SETTLE_TIMEOUT {
+            return (
+                json!({"status": "uncertain", "detail": "Send was invoked but the composer did not clear before timeout"}),
+                0,
+            );
+        }
+    }
+}
+
+fn archive_session_output(args: &SessionArgs) -> (Value, i32) {
+    if is_workstation_locked() {
+        return (
+            json!({"status": "failed", "detail": "Windows workstation is locked; refusing UI automation"}),
+            1,
+        );
+    }
+    let ui = match Ui::new() {
+        Ok(ui) => ui,
+        Err(error) => return (json!({"status": "failed", "detail": error}), 1),
+    };
+    let (expected_title, _) =
+        resolve_session_title(&args.transcript_path, &args.session_id, &args.session_title);
+    if expected_title.is_empty() {
+        return (
+            json!({"status": "failed", "detail": "could not resolve target session title from metadata or arguments"}),
+            1,
+        );
+    }
+    let project_candidates = project_candidates(&args.project, &args.cwd, &args.transcript_path);
+    let window = match ui.find_window() {
+        Ok(window) => window,
+        Err(error) => return (json!({"status": "failed", "detail": error}), 1),
+    };
+    if is_window_minimized(&window) {
+        return (
+            json!({"status": "failed", "detail": "Claude Desktop window is minimized; refusing UI automation"}),
+            1,
+        );
+    }
+    if let Err(error) = ensure_supported_desktop_version(&window) {
+        return (json!({"status": "failed", "detail": error}), 1);
+    }
+    match ui.archive_session_in_window(&window, &project_candidates, &expected_title) {
+        Ok(()) => (
+            json!({"status": "archived", "detail": "session archived in Claude Desktop", "session_id": args.session_id}),
+            0,
+        ),
+        Err(error) => (json!({"status": "failed", "detail": error}), 1),
+    }
+}
+
 fn resolve_session_output(args: &SessionArgs) -> (Value, i32) {
     if is_workstation_locked() {
         return (
@@ -1919,6 +2456,9 @@ fn main() {
         eprintln!("usage: crc-uia submit-prompt --session-id <id> --project <name> --session-title <title> [--cwd <path>] [--transcript-path <path>] [--select]");
         eprintln!("       crc-uia select-session --session-id <id> --project <name> [--cwd <path>] [--transcript-path <path>] [--session-title <title>]");
         eprintln!("       crc-uia resolve-session --session-id <id> --project <name> [--cwd <path>] [--transcript-path <path>] [--session-title <title>]");
+        eprintln!("       crc-uia list-projects");
+        eprintln!("       crc-uia create-session --project <name>");
+        eprintln!("       crc-uia archive-session --session-id <id> --project <name> --session-title <title> [--cwd <path>] [--transcript-path <path>]");
         eprintln!("       crc-uia inspect");
         eprintln!("       crc-uia self-check");
         std::process::exit(2);
@@ -1943,6 +2483,56 @@ fn main() {
                 }
             };
             let (payload, code) = resolve_session_output(&parsed);
+            println!("{payload}");
+            std::process::exit(code);
+        }
+        "list-projects" => {
+            let (payload, code) = list_projects_output();
+            println!("{payload}");
+            std::process::exit(code);
+        }
+        "create-session" => {
+            let project = match parse_project_arg(&args[1..]) {
+                Ok(project) => project,
+                Err(error) => {
+                    print_result("failed", &error);
+                    std::process::exit(2);
+                }
+            };
+            let mut prompt = String::new();
+            if std::io::stdin().read_to_string(&mut prompt).is_err() {
+                print_result("failed", "failed to read prompt from stdin");
+                std::process::exit(1);
+            }
+            let lock = match acquire_operation_lock(DEFAULT_LOCK_TIMEOUT_MS) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    print_result("failed", &error);
+                    std::process::exit(1);
+                }
+            };
+            let (payload, code) = create_session_output(&project, &prompt);
+            drop(lock);
+            println!("{payload}");
+            std::process::exit(code);
+        }
+        "archive-session" => {
+            let parsed = match parse_session_args(&args[1..]) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    print_result("failed", &error);
+                    std::process::exit(2);
+                }
+            };
+            let lock = match acquire_operation_lock(parsed.lock_timeout_ms) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    print_result("failed", &error);
+                    std::process::exit(1);
+                }
+            };
+            let (payload, code) = archive_session_output(&parsed);
+            drop(lock);
             println!("{payload}");
             std::process::exit(code);
         }
@@ -2241,5 +2831,15 @@ mod tests {
             .any(|name| name == "random-input-box-27e54e"));
         assert!(candidates.iter().any(|name| name == "dotfiles"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_create_session_project_argument() {
+        let args = vec!["--project".to_string(), " alpha ".to_string()];
+        assert_eq!(parse_project_arg(&args).unwrap(), "alpha");
+        assert!(parse_project_arg(&[]).is_err());
+        assert!(parse_project_arg(&["--project".to_string()]).is_err());
+        assert!(parse_project_arg(&["--project".to_string(), " ".to_string()]).is_err());
+        assert!(parse_project_arg(&["--other".to_string()]).is_err());
     }
 }

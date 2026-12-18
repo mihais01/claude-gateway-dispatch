@@ -850,13 +850,20 @@ class AppController extends ChangeNotifier {
         if (current == null || !current.loaded || current.afterCursor != cursor) {
           return;
         }
+        final merged = _mergeConversationItems(current.items, page.items);
+        final nextAvailable = page.available;
+        final nextCursor = page.afterCursor ?? current.afterCursor;
+        final changed = !identical(merged, current.items) ||
+            nextAvailable != current.available ||
+            nextCursor != current.afterCursor ||
+            current.error != null;
         _conversations[sessionId] = current.copyWith(
-          items: _mergeConversationItems(current.items, page.items),
-          available: page.available,
-          afterCursor: page.afterCursor ?? current.afterCursor,
+          items: merged,
+          available: nextAvailable,
+          afterCursor: nextCursor,
           error: null,
         );
-        _notify();
+        if (changed) _notify();
         final next = page.hasMore ? page.afterCursor : null;
         if (next == null || next == cursor) break;
         cursor = next;
@@ -1150,6 +1157,12 @@ class AppController extends ChangeNotifier {
       _deferredNeedsSessions = true;
       _deferredNeedsInteractions = true;
     }
+    if (event.kind == 'SessionArchived') {
+      _sessions.removeWhere((session) => session.id == event.sessionId);
+      _interactions.removeWhere((interaction) => interaction.sessionId == event.sessionId);
+      _deferredNeedsSessions = true;
+      _deferredNeedsInteractions = true;
+    }
     if (event.kind == 'SessionStarted' ||
         event.kind == 'AssistantTurnCompleted' ||
         event.kind == 'SessionEnded' ||
@@ -1228,7 +1241,7 @@ class AppController extends ChangeNotifier {
         interactionId: interactionId,
         sessionId: interaction.sessionId,
         action: action,
-        message: action == 'reject' ? message : null,
+        message: action == 'reject' || action == 'revise' ? message : null,
       );
       _interactions.removeWhere((item) => item.id == interactionId);
       _notify();
@@ -1277,6 +1290,71 @@ class AppController extends ChangeNotifier {
     } finally {
       _respondingIds.remove(interaction.id);
       _notify();
+    }
+  }
+
+  Future<List<String>> fetchProjects() async {
+    final api = _activeApi;
+    if (api == null) {
+      throw const ApiException(null, 'unauthorized', 'Not connected to a workstation');
+    }
+    try {
+      return await api.getProjects();
+    } on ApiException catch (error) {
+      if (error.isUnauthorized) _handleUnauthorized();
+      rethrow;
+    }
+  }
+
+  Future<SessionCreationResult> createSession({
+    required String project,
+    required String prompt,
+    String? clientRequestId,
+  }) async {
+    final api = _activeApi;
+    if (api == null) {
+      throw const ApiException(null, 'unauthorized', 'Not connected to a workstation');
+    }
+    if (project.trim().isEmpty) {
+      throw const ApiException(null, 'invalid_project', 'Project must not be empty');
+    }
+    if (prompt.trim().isEmpty) {
+      throw const ApiException(null, 'invalid_prompt', 'Prompt must not be empty');
+    }
+    try {
+      final result = await api.createSession(
+        project: project.trim(),
+        prompt: prompt,
+        clientRequestId: clientRequestId ?? _newRequestId(),
+      );
+      if (result.session != null) {
+        _sessions.removeWhere((session) => session.id == result.session!.id);
+        _sessions.add(result.session!);
+        _sortSessions();
+        _notify();
+      }
+      unawaited(refreshSessions());
+      return result;
+    } on ApiException catch (error) {
+      if (error.isUnauthorized) _handleUnauthorized();
+      rethrow;
+    }
+  }
+
+  Future<void> archiveSession(String sessionId) async {
+    final api = _activeApi;
+    if (api == null) {
+      throw const ApiException(null, 'unauthorized', 'Not connected to a workstation');
+    }
+    try {
+      await api.archiveSession(sessionId);
+      _sessions.removeWhere((session) => session.id == sessionId);
+      _interactions.removeWhere((interaction) => interaction.sessionId == sessionId);
+      _notify();
+      unawaited(refreshSessions());
+    } on ApiException catch (error) {
+      if (error.isUnauthorized) _handleUnauthorized();
+      rethrow;
     }
   }
 

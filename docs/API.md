@@ -93,15 +93,27 @@ Remote decision: `POST /api/v1/interactions/{id}/respond`
 ```json
 {"action": "approve", "session_id": "<session-id>"}
 {"action": "reject", "session_id": "<session-id>", "message": "Not on this branch"}
+{"action": "revise", "session_id": "<session-id>", "message": "Add archive verification"}
 {"action": "answer", "session_id": "<session-id>", "answers": {"Which framework?": "React", "Pick features": "Tests, Docs"}}
 ```
 
 - Permission interactions: `approve` returns only `decision.behavior: "allow"` (no `updatedInput`, no `updatedPermissions`); `reject` returns `deny` with the optional message. `message` is forbidden on approve; `answers` is forbidden.
 - Question interactions: only `action: "answer"` with `answers` is accepted. Keys must exactly match the stored `questions[].question` values; values are non-empty strings (or string arrays, normalized by joining with `", "`), up to 50 questions / 4000 characters per answer. The hook response is `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{...original tool_input fields unchanged, "answers": {...}}}}`.
-- Plan interactions: `approve` returns `PreToolUse` `permissionDecision: "allow"` with `updatedInput` echoing the original `tool_input`; `reject` returns `permissionDecision: "deny"` with `permissionDecisionReason` (message or default). `updatedPermissions` is never added.
+- Plan interactions: `approve` returns `PreToolUse` `permissionDecision: "allow"` with `updatedInput` echoing the original `tool_input`; `reject` returns `permissionDecision: "deny"` with `permissionDecisionReason` (message or default). `revise` is plan-only, requires non-empty `message`, resolves as rejected, and returns `deny` with that feedback as `permissionDecisionReason` so Claude can revise the plan. `updatedPermissions` is never added.
 - Wrong session -> `403`; non-pending duplicate -> `409`; expired -> `410`. Incompatible action/message/answers for the interaction kind -> `400`.
 - Expiry is enforced by waiter timeout, request checks, list/get, and a background ticker. Pending interactions are expired when `UserPromptSubmit`/`Stop`/`StopFailure`/`SessionEnd` advances or ends the session, so late approval returns `410` and the waiting hook gets `204`.
 - If the backend restarts, persisted pending interactions become `EXPIRED` with an `interaction.expired_on_recovery` audit entry (the original hook connection is gone).
+
+## Session creation and archiving
+
+These endpoints are available on both listeners behind the normal auth rules. They require the configured `crc-uia` helper (Desktop open, unlocked, visible, supported version); missing helper returns `503 automation_unavailable`, helper failures return `502`.
+
+- `GET /api/v1/projects` -> `{ "projects": [...] }` from the unique `New session in <project>` sidebar controls.
+- `POST /api/v1/sessions` with `{ "project": "...", "prompt": "...", "client_request_id": "optional" }`:
+  - Creates a new Desktop session by invoking the unique `New session in <project>` button, waiting for a new empty composer in that project, submitting the first prompt, and correlating the new session from `UserPromptSubmit` hooks (prompt match on a newly tracked session id).
+  - Returns `201 { "status": "created", "creation_id": "...", "session": {...} }` when correlated; `202 { "status": "pending", "creation_id": "...", "detail": "..." }` when the helper times out/uncertain or hooks do not report the session within `prompt_confirm_timeout_ms` (never auto-retried). Definite helper failures return `502 automation_failed` and release the idempotency key.
+  - `client_request_id` deduplicates retries and session creation requests are serialized so concurrent calls cannot click New session twice. Hooks must be active in the project for tracking/correlation.
+- `POST /api/v1/sessions/{id}/archive`: archives the session in Claude Desktop via its unique `More options for <title>` → exact `Archive` menu item, marks it `archived`, persists the flag (migration `0004_session_archived.sql`), cancels pending interactions for that session, audits `session.archived`, and emits `SessionArchived`. Archived sessions are excluded from session lists, snapshots, and direct lookup; repeated archive returns `200`. Helper failure leaves the session unchanged.
 
 ## Prompts
 

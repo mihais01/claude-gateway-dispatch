@@ -44,6 +44,8 @@ pub struct Session {
     pub last_assistant: String,
     pub current_tool: Option<String>,
     pub pending_interaction: Option<PendingInteraction>,
+    #[serde(default)]
+    pub archived: bool,
     #[serde(skip_serializing)]
     pub transcript_path: String,
 }

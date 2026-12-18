@@ -198,6 +198,7 @@ pub(crate) async fn ingest_hook(
                     last_assistant: String::new(),
                     current_tool: None,
                     pending_interaction: None,
+                    archived: false,
                     transcript_path: transcript_path.clone(),
                 },
             );

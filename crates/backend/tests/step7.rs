@@ -552,6 +552,103 @@ async fn plan_pre_tool_use_approve_and_reject_shapes() {
             }
         })
     );
+
+    // Third plan request revised with required feedback.
+    let payload = hook_payload(
+        sid,
+        "PreToolUse",
+        json!({
+            "tool_name": "ExitPlanMode",
+            "tool_use_id": "tool-plan-3",
+            "tool_input": {"plan": "Third plan", "planFilePath": "plan3.md"}
+        }),
+    );
+    let waiter = start_wait(&router, &payload);
+    let interaction = wait_pending(&router, sid).await;
+    let id = interaction["id"].as_str().unwrap().to_string();
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/interactions/{id}/respond"),
+        Some(&json!({
+            "action": "revise",
+            "session_id": sid,
+            "message": "   "
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "missing_message");
+    let (status, resolved) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/interactions/{id}/respond"),
+        Some(&json!({
+            "action": "revise",
+            "session_id": sid,
+            "message": "Add archive verification"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resolved["interaction"]["status"], "REJECTED");
+    assert_eq!(
+        resolved["interaction"]["decision_message"],
+        "Add archive verification"
+    );
+    let (hook_status, hook_response) = finish_wait(waiter).await;
+    assert_eq!(hook_status, StatusCode::OK);
+    assert_eq!(
+        hook_response,
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "Add archive verification"
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn permission_rejects_revise_action() {
+    let (state, _rx) = new_state_with(config(), Arc::new(NoopSubmitter));
+    let router = build_local_router(state);
+    let sid = "session-permission-revise";
+    hook(&router, sid, "SessionStart", json!({})).await;
+    let payload = hook_payload(
+        sid,
+        "PermissionRequest",
+        json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo ok"}
+        }),
+    );
+    let waiter = start_wait(&router, &payload);
+    let interaction = wait_pending(&router, sid).await;
+    let id = interaction["id"].as_str().unwrap().to_string();
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/interactions/{id}/respond"),
+        Some(&json!({
+            "action": "revise",
+            "session_id": sid,
+            "message": "change it"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_action");
+    let (status, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/interactions/{id}/respond"),
+        Some(&json!({"action": "approve", "session_id": sid})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let _ = finish_wait(waiter).await;
 }
 
 #[tokio::test]
