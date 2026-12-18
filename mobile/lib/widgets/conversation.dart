@@ -153,7 +153,7 @@ class ConversationNodeTile extends StatelessWidget {
     }
     if (current is ConversationActivityNode) {
       return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6),
+        padding: const EdgeInsets.symmetric(vertical: 2),
         child: ActivityGroupCard(
           node: current,
           toolResults: toolResults,
@@ -442,22 +442,25 @@ class ActivityGroupCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final palette = CrcPalette.of(context);
     var thinkingCount = 0;
     var toolCount = 0;
     var resultCount = 0;
-    final toolNames = <String>[];
-    String? firstThinkingPreview;
+    var hasResult = false;
+    var anyFailed = false;
     for (final part in node.parts) {
       if (part is ConversationThinkingPart) {
         thinkingCount++;
-        firstThinkingPreview ??= part.text.replaceAll(RegExp(r'\s+'), ' ');
       } else if (part is ConversationToolPart) {
         toolCount++;
-        final name = part.block.name.trim();
-        if (name.isNotEmpty && !toolNames.contains(name)) toolNames.add(name);
+        final result = part.result ?? toolResults[part.block.id];
+        if (result != null) {
+          hasResult = true;
+          anyFailed = anyFailed || result.isError;
+        }
       } else if (part is ConversationToolResultPart) {
         resultCount++;
+        hasResult = true;
+        anyFailed = anyFailed || part.result.isError;
       }
     }
     final labels = <String>[
@@ -466,40 +469,47 @@ class ActivityGroupCard extends StatelessWidget {
       if (resultCount > 0) '$resultCount result${resultCount == 1 ? '' : 's'}',
     ];
     final title = labels.isEmpty ? 'Activity' : labels.join(' · ');
-    final subtitle = toolNames.isNotEmpty
-        ? toolNames.take(4).join(' · ')
-        : (firstThinkingPreview ?? '');
     return Material(
       key: Key('activity-group-${node.id}'),
-      color: palette.surface2,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: palette.border),
-      ),
-      clipBehavior: Clip.antiAlias,
+      color: Colors.transparent,
       child: Theme(
         data: theme.copyWith(dividerColor: Colors.transparent),
         child: ExpansionTile(
           key: ValueKey('activity-expansion-${node.id}'),
-          tilePadding: const EdgeInsets.symmetric(horizontal: 10),
-          childrenPadding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+          tilePadding: const EdgeInsets.symmetric(horizontal: 4),
+          childrenPadding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
           dense: true,
-          leading: Icon(Icons.account_tree_outlined,
-              size: 18, color: scheme.onSurfaceVariant),
-          title: Text(
-            title,
-            style: theme.textTheme.labelLarge
-                ?.copyWith(fontWeight: FontWeight.w700),
-          ),
-          subtitle: subtitle.isEmpty
-              ? null
-              : Text(
-                  subtitle,
+          visualDensity: VisualDensity.compact,
+          shape: const Border(),
+          collapsedShape: const Border(),
+          iconColor: scheme.onSurfaceVariant,
+          collapsedIconColor: scheme.onSurfaceVariant,
+          title: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelSmall
-                      ?.copyWith(color: scheme.onSurfaceVariant),
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
+              ),
+              if (hasResult)
+                Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: Text(
+                    anyFailed ? 'Failed' : 'Done',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: anyFailed ? scheme.error : scheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+            ],
+          ),
           children: [
             for (final part in node.parts)
               Padding(

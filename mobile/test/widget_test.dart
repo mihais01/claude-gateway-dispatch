@@ -931,6 +931,8 @@ void main() {
     expect(find.textContaining('Let me check.'), findsOneWidget);
     expect(find.byKey(const Key('activity-group-call_1')), findsOneWidget);
     expect(find.text('1 tool step'), findsOneWidget);
+    expect(find.text('Done'), findsOneWidget);
+    expect(find.text('Bash'), findsNothing);
     expect(find.byKey(const Key('activity-tool-call_1')), findsNothing);
     expect(find.byKey(const Key('tool-card-call_1')), findsNothing);
     expect(find.text('Tool result'), findsNothing);
