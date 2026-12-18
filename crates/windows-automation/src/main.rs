@@ -1143,8 +1143,19 @@ impl Ui {
         window: &IUIAutomationElement,
         projects: &[String],
         expected_title: &str,
-    ) -> Result<(), String> {
-        let (view, _) = self.select_session_in_window(window, projects, expected_title)?;
+    ) -> Result<String, String> {
+        let (view, _) = match self.select_session_in_window(window, projects, expected_title) {
+            Ok(value) => value,
+            Err(error)
+                if error
+                    == "target session was not found in the Claude Desktop sidebar; refusing to select" =>
+            {
+                return Ok(
+                    "session was not present in the Claude Desktop sidebar; marked archived".to_string(),
+                )
+            }
+            Err(error) => return Err(error),
+        };
         let options = self.find_session_options_button(&view.document, expected_title)?;
         let pattern: IUIAutomationExpandCollapsePattern = unsafe {
             options
@@ -1205,7 +1216,7 @@ impl Ui {
                 .find_session_options_button(&view.document, expected_title)
                 .is_ok();
             if !still_listed {
-                return Ok(());
+                return Ok("session archived in Claude Desktop".to_string());
             }
             if start.elapsed() >= SELECTION_TIMEOUT {
                 return Err(
@@ -2312,8 +2323,8 @@ fn archive_session_output(args: &SessionArgs) -> (Value, i32) {
         return (json!({"status": "failed", "detail": error}), 1);
     }
     match ui.archive_session_in_window(&window, &project_candidates, &expected_title) {
-        Ok(()) => (
-            json!({"status": "archived", "detail": "session archived in Claude Desktop", "session_id": args.session_id}),
+        Ok(detail) => (
+            json!({"status": "archived", "detail": detail, "session_id": args.session_id}),
             0,
         ),
         Err(error) => (json!({"status": "failed", "detail": error}), 1),
